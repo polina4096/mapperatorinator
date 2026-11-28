@@ -1,63 +1,35 @@
+# Mapperatorinator, fast inference fork
 
-<div align="right">
-  <details>
-    <summary >🌐 Language</summary>
-    <div>
-      <div align="center">
-        <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=en">English</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=zh-CN">简体中文</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=zh-TW">繁體中文</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ja">日本語</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ko">한국어</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=hi">हिन्दी</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=th">ไทย</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=fr">Français</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=de">Deutsch</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=es">Español</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=it">Italiano</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ru">Русский</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=pt">Português</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=nl">Nederlands</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=pl">Polski</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ar">العربية</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=fa">فارسی</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=tr">Türkçe</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=vi">Tiếng Việt</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=id">Bahasa Indonesia</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=as">অসমীয়া</
-      </div>
-    </div>
-  </details>
-</div>
+This is a fork of [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator), the model that generates fully featured osu! beatmaps for all gamemodes from a song's audio. The model, its weights and its sampling rules are the same as upstream. The fork changes how inference is executed, so that generating a map on your own machine takes seconds.
 
-# Mapperatorinator
+What is different here:
 
-Try the generative model [here](https://colab.research.google.com/github/OliBomby/Mapperatorinator/blob/main/colab/mapperatorinator_inference.ipynb), or MaiMod [here](https://colab.research.google.com/github/OliBomby/Mapperatorinator/blob/main/colab/mai_mod_inference.ipynb). Check out a video showcase [here](https://youtu.be/FEr7t1L2EoA). 
-Community Discord server [here](https://discord.gg/5uTwbXuACK).
+- On Apple silicon the audio encoder and the decode loop run on a new [MLX](https://github.com/ml-explore/mlx) backend with custom Metal kernels. A map for a 60 s song generates in 4 to 7 s on an M3 Max, about 50 times faster than upstream.
+- On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60 s song generates in 2 to 4 s on an RTX 2060 Super, 12 to 17 times faster than upstream's own fast path.
+- Both backends decode several tokens per step by guessing ahead and keeping only the guesses the model confirms. With the same random numbers they emit the same tokens as the stock PyTorch loop. The half precision default on RTX cards is the one exception, see [Correctness](#correctness).
+- Three small tools: `quick.py` keeps the models loaded between maps, `mapset.py` generates several difficulties in one run, `known.py` tells you if the model knows a mapper or a beatmap.
 
----
-
-Mapperatorinator is multi-model framework that uses spectrogram inputs to generate fully featured osu! beatmaps for all gamemodes and [assist modding beatmaps](#maimod-the-ai-driven-modding-tool).
-The goal of this project is to automatically generate rankable quality osu! beatmaps from any song with a high degree of customizability.
-
-This project is built upon [osuT5](https://github.com/gyataro/osuT5) and [osu-diffusion](https://github.com/OliBomby/osu-diffusion). In developing this, I spent about 5700 hours of GPU compute across 261 runs on my 4060 Ti and rented 4090 instances on vast.ai.
+The new backends are on by default and the commands are the same as upstream's. [How it got faster](#how-it-got-faster) explains the work and has the measurements.
 
 ### Use this tool responsibly. Always disclose the use of AI in your beatmaps.
 
 ## Installation
 
-The instruction below allows you to generate beatmaps on your local machine, alternatively you can run it in the cloud with the [colab notebook](https://colab.research.google.com/github/OliBomby/Mapperatorinator/blob/main/colab/mapperatorinator_inference.ipynb).
+You need:
+
+- Python 3.10
+- [Git](https://git-scm.com/downloads)
+- [ffmpeg](http://www.ffmpeg.org/) on your `PATH`
+- An NVIDIA GPU with a current driver, or an Apple silicon Mac. Other hardware is expected to behave like upstream and was not tested.
 
 ### 1. Clone the repository
 
 ```sh
-git clone https://github.com/OliBomby/Mapperatorinator.git
-cd Mapperatorinator
+git clone https://github.com/polina4096/mapperatorinator.git
+cd mapperatorinator
 ```
 
-### 2. (Optional) Create virtual environment
-
-Use Python 3.10, later versions will might not be compatible with the dependencies.
+### 2. Create a virtual environment
 
 ```sh
 python -m venv .venv
@@ -70,107 +42,86 @@ python -m venv .venv
 source .venv/bin/activate
 ```
 
-### 3. Install dependencies
-
-- Python 3.10
-- [Git](https://git-scm.com/downloads)
-- [ffmpeg](http://www.ffmpeg.org/)
-- [CUDA 13.0](https://developer.nvidia.com/cuda-zone) (For NVIDIA GPUs) or [ROCm](https://rocmdocs.amd.com/en/latest/Installation_Guide/Installation-Guide.html) (For AMD GPUs on linux)
-- [PyTorch 2.10](https://pytorch.org/get-started/locally/): Make sure to follow the Get Started guide so you install `torch` and `torchaudio` with GPU support. Select the correct Compute Platform version that you have installed in the previous step.
-
-- and the remaining Python dependencies:
+### 3. Install PyTorch 2.10
 
 ```sh
+# NVIDIA GPU
+pip install torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+
+# Apple silicon
+pip install torch==2.10.0 torchaudio==2.10.0
+```
+
+For anything else pick the command from the [PyTorch site](https://pytorch.org/get-started/locally/) and keep `torch` and `torchaudio` at 2.10. Both packages are needed.
+
+### 4. Install the remaining dependencies
+
+```sh
+# Generation only
+pip install -r requirements-inference.txt
+
+# Or everything, including the web UI and training
 pip install -r requirements.txt
 ```
 
-## Web GUI (Recommended)
+The first generation downloads the model from Hugging Face. A run needs two checkpoints of about 830 MB each: the base model for timing and the one for your gamemode. They land in the normal Hugging Face cache. Set the `HF_HOME` environment variable to keep them somewhere else.
 
-For a more user-friendly experience, consider using the Web UI. It provides a graphical interface to configure generation parameters, start the process, and monitor the output.
+### What differs from the upstream instructions
 
-### Launch the GUI
+- You do not need to install the CUDA toolkit. The PyTorch wheels bring their own CUDA runtime, and the kernels of this fork are compiled at run time with the NVRTC library that ships inside the wheel. A current NVIDIA driver is enough. The `cu128` wheels are the ones that were tested.
+- `requirements-inference.txt` is new. It leaves out the packages that only the web UI, training and logging use (Qt, Lightning, wandb, TensorBoard, datasets). A full generation was run with only these packages on both test machines.
+- MLX is installed automatically on Apple silicon by either requirements file.
+- If SciPy fails to import on a very recent macOS with an error that mentions `_propack`, run `pip install scipy==1.14.1`. `requirements-inference.txt` already pins that version.
 
-Navigate to the cloned `Mapperatorinator` directory in your terminal and run:
+## Generating maps
 
-```sh
-python web-ui.py
-```
-
-This will start a local web server and automatically open the UI in a new window.
-
-### Using the GUI
-
-- **Configure:** Set input/output paths using the form fields and "Browse" buttons. Adjust generation parameters like gamemode, difficulty, style (year, mapper ID, descriptors), timing, specific features (hitsounds, super timing), and more, mirroring the command-line options. (Note: If you provide a `beatmap_path`, the UI will automatically determine the `audio_path` and `output_path` from it, so you can leave those fields blank)
-- **Start:** Click the "Start Inference" button to begin the beatmap generation.
-- **Cancel:** You can stop the ongoing process using the "Cancel Inference" button.
-- **Open Output:** Once finished, use the "Open Output Folder" button for quick access to the generated files.
-
-The Web UI acts as a convenient wrapper around the `inference.py` script. For advanced options or troubleshooting, refer to the command-line instructions.
-
-![python_u3zyW0S3Vs](https://github.com/user-attachments/assets/5312a45f-d51c-4b37-9389-da3258ddd0a1)
-
-## Command-Line Inference
-
-For users who prefer the command line or need access to advanced configurations, follow the steps below. **Note:** For a simpler graphical interface, please see the [Web UI (Recommended)](#web-ui-recommended) section above.
-
-Run `inference.py` and pass in some arguments to generate beatmaps. For this use [Hydra override syntax](https://hydra.cc/docs/advanced/override_grammar/basic/). See `configs/inference/default.yaml` for all available parameters.
-```
-python inference.py \
-  audio_path           [Path to input audio] \
-  output_path          [Path to output directory] \
-  beatmap_path         [Path to .osu file to autofill metadata, and output_path, or use as reference] \
-  
-  gamemode             [Game mode to generate 0=std, 1=taiko, 2=ctb, 3=mania] \
-  difficulty           [Difficulty star rating to generate] \
-  mapper_id            [Mapper user ID for style] \
-  year                 [Upload year to simulate] \
-  hitsounded           [Whether to add hitsounds] \
-  slider_multiplier    [Slider velocity multiplier] \
-  circle_size          [Circle size] \
-  keycount             [Key count for mania] \
-  hold_note_ratio      [Hold note ratio for mania 0-1] \
-  scroll_speed_ratio   [Scroll speed ratio for mania and ctb 0-1] \
-  descriptors          [List of beatmap user tags for style] \
-  negative_descriptors [List of beatmap user tags for classifier-free guidance] \
-  
-  add_to_beatmap       [Whether to add generated content to the reference beatmap instead of making a new beatmap] \
-  start_time           [Generation start time in milliseconds] \
-  end_time             [Generation end time in milliseconds] \
-  in_context           [List of additional context to provide to the model [NONE,TIMING,KIAI,MAP,GD,NO_HS]] \
-  output_type          [List of content types to generate] \
-  cfg_scale            [Scale of the classifier-free guidance] \
-  super_timing         [Whether to use slow accurate variable BPM timing generator] \
-  seed                 [Random seed for generation] \
-```
-
-Example:
-```
-python inference.py beatmap_path="'C:\Users\USER\AppData\Local\osu!\Songs\1 Kenji Ninuma - DISCO PRINCE\Kenji Ninuma - DISCOPRINCE (peppy) [Normal].osu'" gamemode=0 difficulty=5.5 year=2023 descriptors="['skillset/jumps','style/clean']" in_context=[TIMING]
-```
-
-## Interactive CLI
-For those who prefer a terminal-based workflow but want a guided setup, the interactive CLI script is an excellent alternative to the Web UI.
-
-### Launch the CLI
-Navigate to the cloned directory. You may need to make the script executable first.
+The upstream command works unchanged and picks the fast backend for your hardware:
 
 ```sh
-# Make the script executable (only needs to be done once)
-chmod +x cli_inference.sh
+python inference.py audio_path="'path/to/song.mp3'" output_path="'path/to/output'" gamemode=0 difficulty=6.5 year=2022 export_osz=true
 ```
+
+Arguments use [Hydra override syntax](https://hydra.cc/docs/advanced/override_grammar/basic/). Paths need both kinds of quotes, as shown. `configs/inference/default.yaml` lists every parameter and the [original README](README.upstream.md#command-line-inference) describes the common ones.
+
+At start-up it prints which backend it uses, for example `Using the MLX backend (fp32)` or `Using the tree decoder (fp16)`.
+
+### quick.py: keep the models loaded
 
 ```sh
-# Run the script
-./cli_inference.sh
+python quick.py song.mp3 --gamemode 0 --difficulty 6.5 --seed 1 -- year=2022 cfg_scale=1.5
+python quick.py --stop
 ```
 
-### Using the CLI
-The script will walk you through a series of prompts to configure all generation parameters, just like the Web UI.
+The first call starts a background process that loads the models and compiles the kernels. Later calls only pay for the generation itself. The process listens on localhost only and exits after 15 idle minutes. `--stop` ends it right away and frees the GPU memory it holds, about 3.6 GB on the test card. Everything after `--` is passed on as Hydra overrides. Maps go to an `output` folder next to the repository unless you pass `--out DIR`.
 
-It uses a color-coded interface for clarity.
-It provides an advanced multi-select menu for choosing style descriptors using your arrow keys and spacebar.
-After you've answered all the questions, it will display the final command for your review.
-You can then confirm to execute it directly or cancel and copy the command for manual use.
+### mapset.py: several difficulties of one song
+
+```sh
+python mapset.py song.mp3 --diffs 3.5 5.5 8 --gamemode 1
+```
+
+Start-up, audio decoding, the timing pass and the audio encoder run once per song. Every difficulty after the first only costs its own decode. The difficulties share one timing and are packed into a single `.osz`.
+
+### known.py: check a mapper or beatmap id
+
+```sh
+python known.py https://osu.ppy.sh/users/2
+python known.py "https://osu.ppy.sh/beatmapsets/1#osu/75"
+python known.py --tags
+```
+
+It reads the tokenizer of the downloaded V32 model, so it needs no GPU and answers instantly. For a known mapper it prints the `mapper_id=` override. For a known beatmap it prints the mapper and descriptors the model has on record for it, ready to paste into a command. `--tags` lists every descriptor the model knows. V32 has no per-beatmap style entries, so on that model `beatmap_id` has no effect and the mapper plus descriptors are the way to borrow a map's style.
+
+### Backend switches
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `mlx` | `true` | Apple silicon backend. `mlx=false` gives the stock PyTorch path. |
+| `tree_decoder` | `true` | CUDA backend. `tree_decoder=false` gives upstream's CUDA graph loop. |
+| `tree_precision` | `auto` | `fp16` on RTX cards, `fp32` elsewhere. `tree_precision=fp32` is the exact mode and 2 to 3 times slower. |
+| `mlx_speculate`, `tree_speculate` | `true` | Guess ahead. `false` decodes one token per step. |
+
+Requests that the new backends do not cover fall back to upstream's code on their own. The CUDA backend also falls back, with a message, if its kernels cannot be set up.
 
 ## Generation Tips
 
@@ -187,214 +138,178 @@ You can then confirm to execute it directly or cancel and copy the command for m
 - To generate hitsounds for a beatmap, use the `beatmap_path` and `in_context=[NO_HS,TIMING,KIAI]` arguments. Only for V31 model.
 - To generate only timing for a song, use the `super_timing=true` and `output_type=[TIMING]` arguments.
 
-## MaiMod: The AI-driven Modding Tool
+## How it got faster
 
-MaiMod is a modding tool for osu! beatmaps that uses Mapperatorinator predictions to find potential faults and inconsistencies which can't be detected by other automatic modding tools like [Mapset Verifier](https://github.com/Naxesss/MapsetVerifier).
-It can detect issues like:
-- Incorrect snapping or rhythmic patterns
-- Inaccurate timing points
-- Inconsistent hit object positions or new combo placements
-- Weird slider shapes
-- Inconsistent hitsounds or volumes
+### Results
 
-You can try MaiMod [here](https://colab.research.google.com/github/OliBomby/Mapperatorinator/blob/main/colab/mai_mod_inference.ipynb), or run it locally:
-To run MaiMod locally, you'll need to install Mapperatorinator. Then, run the `mai_mod.py` script, specifying your beatmap's path with the `beatmap_path` argument.
-```sh
-python mai_mod.py beatmap_path="'C:\Users\USER\AppData\Local\osu!\Songs\1 Kenji Ninuma - DISCO PRINCE\Kenji Ninuma - DISCOPRINCE (peppy) [Normal].osu'"
-```
-This will print the modding suggestions to the console, which you can then apply to your beatmap manually.
-Suggestions are ordered chronologically and grouped into categories.
-The first value in the circle indicates the 'surprisal' which is a measure of how unexpected the model found the issue to be, so you can prioritize the most important issues.
+The benchmark is a song of exactly 60 seconds, the V32 model, default sampling settings, standard at 6.8★ and taiko at 5.5★. The test machines are an Apple M3 Max with 36 GB and a PC with an RTX 2060 Super 8 GB and a Ryzen 5 3600 on Windows 11.
 
-The model can make mistakes, especially on low surprisal issues, so always double-check the suggestions before applying them to your beatmap.
-The main goal is to help you narrow down the search space for potential issues, so you don't have to manually check every single hit object in your beatmap.
+Generation time is measured with the models already loaded. It covers everything from the audio file to the finished `.osz`: audio decoding, both encoder passes, the timing pass, the map pass and post-processing. Each number is the mean over the same seeds for both sides.
 
-### MaiMod GUI
-To run the MaiMod Web UI, you'll need to install Mapperatorinator.
-Then, run the `mai_mod_ui.py` script. This will start a local web server and automatically open the UI in a new window:
+| | Upstream | This fork | Speedup |
+|---|---|---|---|
+| M3 Max, standard | 386 s | 7.0 s | 55x |
+| M3 Max, taiko | 189 s | 3.9 s | 49x |
+| RTX 2060 Super, standard | 49 s | 4.1 s | 12x |
+| RTX 2060 Super, taiko | 33 s | 1.9 s | 17x |
 
-```sh
-python mai_mod_ui.py
-```
+On the Mac the upstream path is the stock PyTorch loop on MPS. Its time depends a lot on the seed: the two standard seeds took 227 s and 546 s for maps of almost the same size, which makes the speedup 34x for one and 74x for the other. On the PC the upstream path is its CUDA graph loop in fp32, because the 2060 Super has no native bf16.
 
-<img width="850" height="1019" alt="afbeelding" src="https://github.com/user-attachments/assets/67c03a43-a7bd-4265-a5b1-5e4d62aca1fa" />
+| RTX 2060 Super | PyTorch loop | Upstream default | Fork (fp32) | Fork (fp16) |
+|---|---|---|---|---|
+| Standard | 89 s (0.6x) | 49 s | 11.7 s (4.2x) | 4.1 s (12x) |
+| Taiko | 61 s (0.5x) | 33 s | 4.6 s (7.1x) | 1.9 s (17x) |
 
-## Overview
+The sampled maps differ between the columns, because each path draws its random numbers differently. Averaged over the seeds the maps are of comparable size on both sides.
 
-### Tokenization
+#### Loading
 
-Mapperatorinator converts osu! beatmaps into an intermediate event representation that can be directly converted to and from tokens.
-It includes hit objects, hitsounds, slider velocities, new combos, timing points, and taiko/mania scroll speeds.
+Loading is a few seconds on either side and is paid once per process. The fork is a little quicker at it, since training-only imports are lazy and the PyTorch weights stay on the CPU.
 
-Here is a small examle of the tokenization process:
+| Python imports and model loading | Upstream | This fork |
+|---|---|---|
+| M3 Max | 7.8 s | 3.0 s |
+| RTX 2060 Super | 6.6 s | 5.6 s |
 
-![mapperatorinator_parser](https://github.com/user-attachments/assets/84efde76-4c27-48a1-b8ce-beceddd9e695)
+The first map in a fresh process is also slower than the later ones, because the fork compiles its decode graphs when it first needs them. On the PC the first map takes about 2.5 s longer. On the Mac the first standard map took 16 s and the next two about 11 s each, before it settled at 7 s. Taiko on the Mac took 7 s for the first map and 4 s from the second.
 
-To save on vocabulary size, time events are quantized to 10ms intervals and position coordinates are quantized to 32 pixel grid points.
-V32 adds onto this a position refinement token which allows it to generate coordinates with a 2 pixel precision.
+So a one-off `python inference.py` run, from starting Python to the finished map, looks like this:
 
-### Model architecture
-The model is a modified version of [HF Transformers Whisper](https://huggingface.co/docs/transformers/en/model_doc/whisper#transformers.WhisperForConditionalGeneration) model, with custom input embeddings and loss function.
-We've added RoPE positional embeddings and optimized it for training on variable length data using Flash Attention's variable length attention methods.
-Model size amounts to 219M parameters.
-This model was found to be 2x faster and use 2x less memory than the original Whisper model.
+| One-off command | Upstream | This fork |
+|---|---|---|
+| M3 Max, standard | 549 s | 19 s |
+| M3 Max, taiko | 185 s | 11 s |
+| RTX 2060 Super, standard | 46 s | 12 s |
+| RTX 2060 Super, taiko | 41 s | 10 s |
 
-The high-level overview of the model's input-output is as follows:
+If you generate more than one map, use `quick.py`. It keeps the process alive, so every map after the first costs only the generation time from the first table. On the PC that is 2 to 4 s per map against 10 to 12 s for separate commands.
 
-![Picture2](https://user-images.githubusercontent.com/28675590/201044116-1384ad72-c540-44db-a285-7319dd01caad.svg)
+### Where the time was going
 
-The model uses Mel spectrogram frames as encoder input, with one frame per input position. The model decoder output at each step is a softmax distribution over a discrete, predefined, vocabulary of events. Outputs are sparse, events are only needed when a hit-object occurs, instead of annotating every single audio frame.
+V32 is a 219M parameter encoder-decoder, a modified Whisper. A song is cut into overlapping 16 s windows. For each window the encoder reads the spectrogram once, then the decoder writes the map one token at a time. This happens twice per song: a timing pass with the base model, then the map pass with the gamemode model. A 2 min 32 s song used for profiling has 84 windows per pass, and a standard map for it is about 10,000 tokens.
 
-### Multitask training format
+So the job is roughly 11,000 decoder steps at batch size 1. A single step of a model this small is far too little arithmetic to keep a GPU busy. This is what one map token cost before the fork:
 
-![Multitask training format](https://github.com/user-attachments/assets/62f490bc-a567-4671-a7ce-dbcc5f9cd6d9)
+| | Time per map token |
+|---|---|
+| M3 Max, PyTorch on MPS | about 59 ms |
+| 2060 Super, plain `generate` loop | 18 ms |
+| 2060 Super, upstream's CUDA graph loop | 7.8 ms |
+| 2060 Super, reading every decoder weight once | roughly 1 ms |
 
-Before the SOS token are additional tokens that facilitate conditional generation. These tokens include the gamemode, difficulty, mapper ID, year, circle size, SV, descriptors, and other metadata.
-During training, these tokens do not have accompanying labels, so they are never output by the model. 
-Also during training there is a random chance that a metadata token gets replaced by an 'unknown' token, so during inference we can use these 'unknown' tokens to reduce the amount of metadata we have to give to the model.
+The last row is an estimate of the floor: about 100M decoder weights in fp32, read at the 380 GB/s of memory bandwidth measured on that card. Everything above it is overhead. Python, framework dispatch for hundreds of tiny operations, and sampling on the CPU with a GPU sync for every token.
 
-### Seamless long generation
+Two conclusions came out of this. Removing overhead is worth much more than speeding up the math. And since a step is bound by reading the weights, extra rows that pass through the same weights in the same step are close to free. The main trick builds on the second point.
 
-The context length of the model is 16.4 seconds long. This is obviously not enough to generate a full beatmap, so we have to split the song into multiple windows and generate the beatmap in small parts.
-To make sure that the generated beatmap does not have noticeable seams in between windows, we use a 90% overlap and generate the windows sequentially.
-Each generation window except the first starts with the decoder pre-filled up to 50% of the generation window with tokens from the previous windows.
-We use a logit processor to make sure that the model can't generate time tokens that are in the first 50% of the generation window.
-Additionally, the last 40% of the generation window is reserved for the next window. Any generated time tokens in that range are treated as EOS tokens.
-This ensures that each generated token is conditioned on at least 4 seconds of previous tokens and 3.3 seconds of future audio to anticipate.
+### Several tokens per step
 
-To prevent offset drifting during long generation, random offsets have been added to time events in the decoder during training.
-This forces it to correct timing errors by listening to the onsets in the audio instead, and results in a consistently accurate offset.
+Beatmap token streams are very regular. A hit object is a short group of tokens of fixed kinds: time, snapping, position, hitsound and so on. Many values repeat from the object before, and time moves forward by a handful of recurring gaps. So the next few tokens can often be guessed.
 
-### Refined coordinates with diffusion (V29)
+Each decoder step therefore carries a small tree. The root is the last token that is known for sure. Its children are guesses for the next token, their children are guesses for the one after, up to 16 rows in total. All rows run through the network as one batch. An attention mask makes each row see only the committed sequence and its own ancestors in the tree.
 
-Position coordinates generated by the decoder are quantized to 32 pixel grid points, so afterward we use diffusion to denoise the coordinates to the final positions.
-For this we trained a modified version of [osu-diffusion](https://github.com/OliBomby/osu-diffusion) that is specialized to only the last 10% of the noise schedule, and accepts the more advanced metadata tokens that Mapperatorinator uses for conditional generation.
+Sampling then walks the tree from the root. The root row holds the real distribution for the next token, and a token is sampled from it as usual. If that token happens to be one of the guessed children, the child's row already holds the real distribution for the following position, and the walk continues there. It ends at the first sampled token that was not guessed. The next step starts from that token.
 
-Since the Mapperatorinator model outputs the SV of sliders, the required length of the slider is fixed regardless of the shape of the control point path.
-Therefore, we try to guide the diffusion process to create coordinates that fit the required slider lengths.
-We do this by recalculating the slider end positions after every step of the diffusion process based on the required length and the current control point path.
-This means that the diffusion process does not have direct control over the slider end positions, but it can still influence them by changing the control point path.
+The output does not change. Every position has its own random number assigned in advance, every distribution that gets used is exactly what the model computes for that prefix, and a guess only counts when the model samples precisely that token. Guessing decides how many tokens a step yields and nothing else. A wrong guess wastes a row of GPU work that would have been idle anyway.
 
-### Post-processing
+The guesser is simple on purpose. It is two count tables that fill up while the map is being generated. One predicts the kind of the next token from the last few kinds. The other predicts the value from the last few values of the same kind. Time tokens are stored as gaps, so the statistics carry over from one window to the next. Planning a 16 row tree takes about 45 µs of Python.
 
-Mapperatorinator does some extra post-processing to improve the quality of the generated beatmap:
+| | Tokens per step |
+|---|---|
+| Taiko, tree of guesses | 5.5 |
+| Standard, tree of guesses | 2.7 |
+| Taiko, a single chain of guesses (the first version) | 2.2 |
 
-- Resnap time events to the nearest tick using the snap divisors generated by the model.
-- Convert mania column events to X coordinates.
-- Generate slider paths for taiko drumrolls.
-- Fix big discrepancies in required slider length and control point path length.
+Standard gains less because the two position tokens of an object are close to unpredictable, so every object costs at least two steps.
 
-### Super timing generator
+Classifier-free guidance (`cfg_scale`, descriptors, negative descriptors) is a second stream of rows over the negative prompt inside the same step, so guided generation stays on the fast path. On the Mac guidance adds about 45% to the run time. Before this, a guided standard map on the stock MPS path ran for about 18 minutes and then died out of memory on the 36 GB machine. The same command now finishes in about two minutes.
 
-Super timing generator is an algorithm that improves the precision and accuracy of generated timing by infering timing for the whole song 20 times and averaging the results.
-This is useful for songs with variable BPM, or songs with BPM changes. The result is almost perfect with only sometimes a section that needs manual adjustment.
+### Apple silicon: the MLX backend
 
-## Training
+PyTorch on MPS has nothing like CUDA graphs, so the per-token overhead cannot be removed from inside PyTorch. The fork rebuilds the network in MLX and reads the weights from the PyTorch model that gets loaded anyway. Gamemode fine-tunes and merged LoRAs carry over because of that.
 
-The instruction below creates a training environment on your local machine.
+- The encoder runs over all windows of the song in batches before decoding starts.
+- The prompt of a window is processed in one compiled forward pass. Prompts are padded to a few fixed lengths so that compiled graphs are reused.
+- A decode step is one function compiled with `mx.compile`. The logits processors, the top-p filter and the random draw for all rows are part of it, so a step never returns to Python or the CPU halfway.
+- The key/value cache is never copied. New rows attend to the cache and to each other through a softmax that is computed in two parts.
+- A step is a long chain of small matrix products that each wait for the previous one. MLX's general matmul is bound by latency in that situation, so the linear layers and attention products run in four custom Metal kernels. A 16 row step went from 5.9 ms to 4.5 ms.
+- One more Metal kernel replaces the rotary embedding in the encoder. An encoder pass got about 20% faster.
+- MLX's buffer cache used to grow to 25 GB during a run and cause stalls of several seconds. It is capped now.
 
-### 1. Clone the repository
+Half precision was tried on the Mac and dropped. It was not faster end to end and it shifted the sampling distribution of a step by up to 2%, so the MLX backend runs in fp32.
 
-```sh
-git clone https://github.com/OliBomby/Mapperatorinator.git
-cd Mapperatorinator
-```
+### NVIDIA: the tree decoder
 
-### 2. (Optional) Create your own dataset
+Upstream already has a CUDA graph loop that replays one captured forward pass per token and samples on the host. The tree decoder pushes the same idea further.
 
-Create your own dataset using the [Mapperator console app](https://github.com/mappingtools/Mapperator/blob/master/README.md#create-a-high-quality-dataset). It requires an [osu! OAuth client token](https://osu.ppy.sh/home/account/edit) to verify beatmaps and get additional metadata. Place the dataset in a `datasets` directory next to the `Mapperatorinator` directory.
+- One whole step is a single CUDA graph. It commits the rows that the previous step confirmed, runs the twelve decoder layers, applies the logits processors and does the nucleus draw. A step costs one graph replay and one small read-back.
+- The decoder is rewritten for this architecture as LLM-generated CUDA kernels. Only the shapes are compiled in. The weights are loaded from the checkpoint as usual and repacked once into the layout the kernels read, so gamemode fine-tunes and merged LoRAs run on the same kernels. The kernels are compiled at run time with NVRTC, the compiler library inside the PyTorch wheel, called through `ctypes`. There is no build step and no toolkit to install. Compiled kernels are cached in `~/.cache/mapperatorinator-kernels`.
+- On RTX cards the matrix products run on the tensor cores in fp16 (`mma.sync` with fp32 accumulation). The 2060 Super measured 7.0 TFLOPS in fp32 and 26.8 TFLOPS in fp16, so this matters a lot.
+- Each product kernel finishes the work that used to need separate kernels: bias, residual add, GELU, rotary embedding and the write into the key/value cache. RMSNorm weights are folded into the projection that follows. The weights are stored in the order the kernel reads them.
+- Attention is one kernel per head. It computes scores, softmax and the weighted sum of values in a single pass over the cache, the idea known as flash-decoding. The warps of a block each take a share of the cache slots and merge their running maximum and sum at the end.
+- Sampling is one kernel that does score processing, softmax, the top-p cut and the draw. It takes 15 µs. The same work as separate operations took about 190 µs.
+- The inputs and outputs of a step live in pinned host memory that the kernels read and write directly. With the Windows display driver the usual copy calls around a graph replay cost about 120 µs per step. This way it is about 38 µs.
 
-Note that this creates a dataset of type `mmrs`, so you'll have to set the `dataset_type` argument to `mmrs` in the training config.
-Also update the data start and end indices for train/test split according to the number of mapsets of your dataset.
-The dataset path should point to the root folder of your dataset. The path is local to the docker container, so if you placed your dataset called `cool_dataset` into the `datasets` directory, then it should be `/workspace/datasets/cool_dataset`.
+The first working version of the tree decoder needed 2.2 to 2.6 ms per step. The tensor core version needs about 1.2 ms, and that time is the same for 1 row or 16. Every step therefore carries a full 16 row tree. Per map token the decode is now at about 0.7 ms, down from 7.8 ms with upstream's loop.
 
-```sh
-Mapperator.ConsoleApp.exe dataset2 -t "/Mapperatorinator/datasets/beatmap_descriptors.csv" -i "path/to/osz/files" -o "/datasets/cool_dataset"
-```
+Half precision is only used where it is harmless. Weights and the cached keys and values are fp16. The residual stream, attention scores, softmax, norms and logits stay in fp32. Queries and attention weights are fp32 numbers split into two fp16 halves, so the tensor core products keep fp32 precision. The sums of squares for RMSNorm are accumulated as fixed-point integers, which makes them independent of the order in which GPU threads finish. A seed therefore reproduces the same map bit for bit.
 
-If you skip this step, the Mapperatorinator training script by default downloads [a dataset from Hugging Face](https://huggingface.co/datasets/project-riz/osu-beatmaps) which contains all ranked maps.
-Depending on your needs, it's enough to filter this dataset instead of creating your own. For example, if you only want to train on Taiko maps, you can filter the dataset with `gamemode=[1]`.
+The prompt pass of each window and the audio encoder were rebuilt the same way. The encoder takes about 11 ms per window on the 2060 Super. For a standard map of the 2 min 32 s song, with about 3,700 steps, the time splits like this:
 
-### 3. (Optional) Set-up Weight & Biases for logging
-Create an account on [Weight & Biases](https://wandb.ai/site) and get your API key from your account settings.
-Then set the `WANDB_API_KEY` environment variable, so the training process knows to log to this key. Or use `wandb login` command to log in through the terminal.
+| Part | Time |
+|---|---|
+| Decode steps | 4.6 s |
+| Prompt passes | 1.8 s |
+| Audio encoder, two passes | 1.8 s |
+| Guess planning and other Python | about 1 s |
 
-```sh
-export WANDB_API_KEY=<your_api_key>
-```
+### Start-up and the Python side
 
-### 4. Create docker container
+Once decoding was fast, the fixed costs became visible.
 
-Training in your venv is also possible, but we recommend using Docker on WSL for better performance. This automatically builds the correct version of Flash Attention, and ensures that all dependencies are correctly installed.
+- The fast backends hold their own copy of the weights. The PyTorch copy now stays on the CPU and only moves to the GPU if a request falls back to the stock loop. On CUDA this cut the memory held by `quick.py` from 6.1 GB to 3.6 GB.
+- Imports that only training needs are loaded lazily, and the audio file is decoded in a background thread while the models load. This saves about 2.5 s of start-up on the Mac.
+- Building the prompt tokens of a window was rewritten without per-element tensor writes. It is 22 times faster and produces the same tokens.
+- The guess planner caches its candidate lists and invalidates them exactly when the underlying counts change. A plan went from 108 µs to 45 µs and is identical to what the uncached planner produces.
+- A one-off `inference.py` run still spends 3 to 6 s on Python imports and model loading, plus the warm-up of the first map. `quick.py` exists to pay that once.
+- `mapset.py` shares everything that does not depend on the difficulty. Two taiko difficulties of a 2 min 32 s song took 26.9 s on the Mac, against 58 s as two separate runs.
 
-```sh
-docker compose up -d --force-recreate
-docker attach mapperatorinator_space
-cd Mapperatorinator
-```
+### Correctness
 
-If building Flash Attention takes too long, you can also use [the pre-built image from Docker Hub](https://hub.docker.com/repository/docker/olibomby/mapperatorinator/general).
+Speed is worth nothing if the model's output changes, so each stage of the work was checked against the stock loop. The test gives the stock PyTorch loop and the new backend the same random numbers and compares the tokens they emit.
 
-### 5. Configure parameters and begin training
+- On the Mac, in fp32, the tokens are identical on every slice that was compared: taiko (3,346 tokens), standard (1,146), mania 4K (2,610) and standard with guidance (3,790).
+- On CUDA with `tree_precision=fp32` the tokens are identical on taiko (2,260 tokens) and on guided standard (4,541 tokens). On unguided standard one token out of 2,049 differed, at a position where two candidates had the same probability to within rounding.
+- The CUDA default on RTX cards is fp16, and that mode is not bit-identical to fp32. Over about 2,900 real token positions its sampling distributions differ from fp32 by 0.06% on average (total variation distance), with a worst case of 3.6% at one position. A seed still gives the same map every time, but not the map that fp32 gives for that seed. Use `tree_precision=fp32` if you want the exact mode.
+- There is one deliberate difference with guidance. When the positive and negative prompts have different lengths, the stock loop pads the shorter one and the negative prompt then attends to the padding. The new backends drop the padding, which is what the attention mask asks for. With as many negative descriptors as descriptors the prompts have the same length and the outputs match the stock loop.
 
-All training configurations are located in `./configs/train/default.yaml` and `./configs/train/v32.yaml`.
+### What did not help
 
-I recommend making a copy of `v32.yaml` and override the configuration values there, so you have a record of your training config for reproducibility.
+- Running the second encoder pass in parallel with the timing pass. The GPU is saturated either way, on both machines.
+- A guesser that knows the beat grid. It did slightly worse than plain statistics, because the model's time tokens carry their own jitter.
+- Wider trees of 24 to 32 rows on the Mac. More tokens per step, but each step cost more than it gained.
+- An fp16 convolution stem in the CUDA encoder. It doubled the encoder's error for a tiny gain.
+- Merging the final attention reduction into the attention kernel, larger blocks in the matrix kernels and finer prompt padding on CUDA. Slower or no change.
+- Loading the two models in parallel threads. `from_pretrained` in transformers is not thread safe.
 
-```yaml
-data:
-  dataset_type: "mmrs"
-  train_dataset_path: "/workspace/datasets/cool_dataset"
-  test_dataset_path: "/workspace/datasets/cool_dataset"
-  train_dataset_start: 0
-  train_dataset_end: 90
-  test_dataset_start: 90
-  test_dataset_end: 100
-  gamemodes: [0, 1, 2, 3]
-  ranked_statuses: [1, 2]
-```
+### Limits
 
-Begin training by calling `python osuT5/train.py` or `torchrun --nproc_per_node=NUM_GPUS osuT5/train.py` for multi-GPU training.
-You can also use `multi_train.sh` to automatically train a base model and several fine-tunes for different gamemodes.
-
-```sh
-python osuT5/train.py -cn your-new-training-config
-```
-
-### 6. LoRA fine-tuning
-
-You can also fine-tune a pre-trained model with [LoRA](https://arxiv.org/abs/2106.09685) to adapt it to a specific style or gamemode.
-To do this, adapt `configs/train/lora_v32.yaml` to your needs and run the `lora_v32` training config:
-
-```sh
-python osuT5/train.py -cn lora_v32 train_dataset_path="/workspace/datasets/cool_dataset" test_dataset_path="/workspace/datasets/cool_dataset" train_dataset_end=90 test_dataset_start=90 test_dataset_end=100
-```
-
-I recommend making a dataset with:
-- At least 10 beatmaps
-- All songs fully mapped, no unfinished sections
-- A consistent mapping style or theme across the whole dataset
-- Varied song genres and difficulty ratings
-
-Important LoRA parameters to consider:
-- `pretrained_path`: Path or HF repo of the base model to fine-tune.
-- `r`: Rank of the LoRA matrices. Higher values increase model capacity but also memory usage.
-- `lora_alpha`: Scaling factor for the LoRA updates.
-- `total_steps`: Total number of training steps. Balance this according to your dataset size.
-- `enable_lora`: Whether to use LoRA or full model fine-tuning.
-- `lora_metadata.ckpt_subfolders`: Which checkpoint subfolder(s) the LoRA can be applied to during inference, e.g. `["gamemode=0"]` or `["", "gamemode=0"]`. If omitted or left `null`, the LoRA is always allowed to load.
-
-During inference, you can specify the LoRA weights to use with the `lora_path` argument.
-This can be a local path or a Hugging Face repo.
-The training checkpoint writes a `mapperatorinator_lora_metadata.json` file into the LoRA folder, and inference reads it to skip incompatible LoRAs automatically when the current model checkpoint subfolder does not match.
+- V32 is the only model that was tested. Models with another backbone, beam search, `parallel=true`, `use_server=true` and super timing run on upstream's code as before.
+- The web UI goes through upstream's inference server and was not tested with this fork. Expect upstream speed there.
+- All CUDA numbers come from one card on Windows. The code handles Linux but was never run there. There are no measurements on newer cards, where upstream's default path is faster than on the 2060 Super because it can use bf16. Mania and catch were not run on CUDA.
+- The tensor core kernels need an RTX card (compute capability 7.5 or newer). Other NVIDIA cards use the fp32 kernels.
+- In the benchmark on the Mac, one standard seed gave a different map when it was repeated late in the same long-lived process. Fresh processes reproduced their maps exactly. This was not investigated yet.
+- On a Mac, many generations back to back heat the machine up, and GPU throughput can drop to about a third until it cools down. A single run is not affected.
 
 ## See also
+- [Original README](README.upstream.md)
 - [Mapper Classifier](./classifier/README.md)
 - [RComplexion](./rcomplexion/README.md)
 
 ## Credits
 
-Special thanks to:
+Mapperatorinator is the work of [OliBomby](https://github.com/OliBomby). This fork only changes how inference is executed. Thanks for such an amazing project!
+
+Special thanks from the original project to:
 1. The authors of [osuT5](https://github.com/gyataro/osuT5) for their training code.
 2. Hugging Face team for their [tools](https://huggingface.co/docs/transformers/index).
 3. [Jason Won](https://github.com/jaswon) and [Richard Nagyfi](https://github.com/sedthh) for bouncing ideas.
