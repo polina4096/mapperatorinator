@@ -1,6 +1,7 @@
 import logging
 import multiprocessing
 import sys
+import threading
 
 import utils.excepthook  # noqa
 import os.path
@@ -23,7 +24,7 @@ from utils import routed_pickle
 from config import InferenceConfig
 from diffusion_pipeline import DiffisionPipeline
 from osuT5.osuT5.config import TrainConfig
-from osuT5.osuT5.dataset.data_utils import events_of_type, TIMING_TYPES, merge_events
+from osuT5.osuT5.dataset.data_utils import events_of_type, TIMING_TYPES, merge_events, load_audio_file
 from osuT5.osuT5.inference import Preprocessor, Processor, Postprocessor, BeatmapConfig, GenerationConfig, \
     generation_config_from_beatmap, beatmap_config_from_beatmap, background_line
 from osuT5.osuT5.inference.server import InferenceClient
@@ -137,6 +138,26 @@ def compile_device_and_seed(args: InferenceConfig, verbose=True):
         if verbose:
             print(f"fast_decoder_loop requires CUDA; disabling on '{args.device}'.")
         args.fast_decoder_loop = False
+
+    # The tree decoder supersedes the fast decoder loop on CUDA.
+    if args.tree_decoder and (args.device != "cuda" or args.use_server):
+        args.tree_decoder = False
+    elif args.tree_decoder:
+        if args.tree_precision == "auto":
+            # Half precision pays where the GPU has tensor cores (RTX 20 series and newer).
+            name = torch.cuda.get_device_name(0)
+            args.tree_precision = "fp16" if torch.cuda.get_device_capability(0) >= (7, 0) and "GTX" not in name else "fp32"
+        if verbose:
+            print(f"Using the tree decoder ({args.tree_precision}) for the encoder and decode loop."
+                  + (" Set tree_precision=fp32 for output identical to the stock loop." if args.tree_precision != "fp32" else ""))
+
+    # The MLX backend is the Apple-silicon counterpart of the fast decoder loop.
+    if args.mlx:
+        from osuT5.osuT5.inference.mlx_decode import MLX_AVAILABLE
+        if args.device != "mps" or not MLX_AVAILABLE:
+            args.mlx = False
+        elif verbose:
+            print(f"Using the MLX backend ({args.mlx_precision}) for the encoder and decode loop.")
 
     message = None
     if args.attn_implementation == "auto":
@@ -444,6 +465,29 @@ def should_load_separate_timing_model(args: InferenceConfig, output_type: list[C
     return current_ckpt_path != base_ckpt_path or current_subfolder != base_subfolder
 
 
+_audio_preloads: dict = {}
+
+
+def preload_audio(args: InferenceConfig):
+    """Start decoding the input audio in the background. Decoding is mostly an ffmpeg
+    subprocess, so it overlaps with model loading instead of following it."""
+    path = args.audio_path
+    if not path or path in _audio_preloads or not Path(path).is_file():
+        return
+    box = {}
+
+    def work():
+        try:
+            box["audio"] = load_audio_file(path, args.train.data.sample_rate,
+                                           normalize=args.train.data.normalize_audio)
+        except Exception:  # the foreground load will raise the real error
+            pass
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    _audio_preloads[path] = (thread, box)
+
+
 def generate(
         args: InferenceConfig,
         *,
@@ -484,7 +528,13 @@ def generate(
     processor = Processor(args, model, tokenizer)
     postprocessor = Postprocessor(args, logger=logger)
 
-    audio = preprocessor.load(audio_path)
+    audio = None
+    preload = _audio_preloads.pop(audio_path, None)
+    if preload is not None:
+        preload[0].join()
+        audio = preload[1].get("audio")
+    if audio is None:
+        audio = preprocessor.load(audio_path)
     sequences = preprocessor.segment(audio)
     extra_in_context = {}
     output_type = args.output_type.copy()
@@ -681,34 +731,51 @@ def load_diff_model(
     return model, tokenizer
 
 
+def load_generation_models(args: InferenceConfig, verbose: bool = True, timing=None):
+    """Load the main model and, when the timing pass needs it, the base model (or take an
+    already loaded (timing_model, timing_tokenizer) pair from `timing`).
+    -> (model, tokenizer, timing_model, timing_tokenizer)
+
+    (One after the other: transformers' from_pretrained is not thread-safe, and loading
+    is bound by Python anyway, so threads gain nothing.)"""
+    # With the MLX backend the PyTorch weights are only a source to copy from (and a
+    # fallback), so they are loaded on the CPU and moved to the device only if needed.
+    lazy_torch = ((args.mlx or args.tree_decoder) and not args.use_server and not args.super_timing
+                  and not args.parallel and args.num_beams == 1)
+    load_device = "cpu" if lazy_torch else args.device
+    kw = dict(max_batch_size=args.max_batch_size, use_server=args.use_server, precision=args.precision,
+              attn_implementation=args.attn_implementation, gamemode=args.gamemode,
+              fast_decoder_loop=args.fast_decoder_loop)
+    model, tokenizer = load_model_with_server(args.model_path, args.train, load_device, lora_path=args.lora_path,
+                                              auto_select_gamemode_model=args.auto_select_gamemode_model, **kw)
+    timing_model, timing_tokenizer = None, None
+    if should_load_separate_timing_model(args):
+        if verbose:
+            print("Using base model for timing generation.")
+        if timing is not None:
+            timing_model, timing_tokenizer = timing
+        else:
+            timing_model, timing_tokenizer = load_model_with_server(args.model_path, args.train, load_device,
+                                                                    auto_select_gamemode_model=False, **kw)
+    if lazy_torch:
+        if args.mlx:
+            from osuT5.osuT5.inference.mlx_decode import keep_torch_weights_on_cpu as keep
+        else:
+            from osuT5.osuT5.inference.tree_decode import keep_torch_weights_on_cpu_tree as keep
+        for m in (model, timing_model):
+            if m is not None:
+                keep(m, args.device)
+    return model, tokenizer, timing_model, timing_tokenizer
+
+
 @hydra.main(config_path="configs/inference", config_name="v32", version_base="1.1")
 def main(args: InferenceConfig):
     args = OmegaConf.to_object(args) if isinstance(args, DictConfig) else args
     compile_args(args)
     setup_inference_environment(args.seed)
+    preload_audio(args)
 
-    model, tokenizer = load_model_with_server(args.model_path, args.train, args.device,
-                                              max_batch_size=args.max_batch_size, use_server=args.use_server,
-                                              precision=args.precision, attn_implementation=args.attn_implementation,
-                                              lora_path=args.lora_path, gamemode=args.gamemode,
-                                              auto_select_gamemode_model=args.auto_select_gamemode_model,
-                                              fast_decoder_loop=args.fast_decoder_loop)
-
-    timing_model, timing_tokenizer = None, None
-    if should_load_separate_timing_model(args):
-        print("Using base model for timing generation.")
-        timing_model, timing_tokenizer = load_model_with_server(
-            args.model_path,
-            args.train,
-            args.device,
-            max_batch_size=args.max_batch_size,
-            use_server=args.use_server,
-            precision=args.precision,
-            attn_implementation=args.attn_implementation,
-            gamemode=args.gamemode,
-            auto_select_gamemode_model=False,
-            fast_decoder_loop=args.fast_decoder_loop,
-        )
+    model, tokenizer, timing_model, timing_tokenizer = load_generation_models(args)
 
     diff_model, diff_tokenizer, refine_model = None, None, None
     if args.generate_positions:

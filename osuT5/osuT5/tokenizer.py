@@ -6,7 +6,6 @@ from typing import Union, Optional
 
 from huggingface_hub import list_repo_files
 import numpy as np
-from pandas import DataFrame
 from tqdm import tqdm
 from transformers.utils import PushToHubMixin, cached_file
 
@@ -541,7 +540,7 @@ class Tokenizer(PushToHubMixin):
 
         self.beatmap_idx = beatmap_idx
 
-    def _get_metadata(self, args: TrainConfig) -> DataFrame:
+    def _get_metadata(self, args: TrainConfig) -> "DataFrame":  # pandas, imported lazily
         return filter_mmrs_metadata(
             load_mmrs_metadata(args.data.train_dataset_path),
             start=args.data.train_dataset_start,

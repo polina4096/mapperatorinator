@@ -78,6 +78,12 @@ class InferenceConfig:
     snap_near_perfect_overlaps: bool = True  # Snap nearly overlapping positions to each other
     fast_decoder_loop: bool = False  # Replace HF generate with a CUDA-graph decode loop; ~2-6x faster decode (fp16/bf16 > fp32), quality-equivalent. Requires CUDA; falls back to the stock loop where unsupported.
     super_timing_fast_loop: bool = False  # Use the fast decoder loop for super timing instead of the batched-parallel path. Separate from fast_decoder_loop because super timing's parallel path may be faster on some GPUs; benchmark before enabling.
+    mlx: bool = True  # Apple silicon: run the encoder and the decode loop on MLX instead of PyTorch MPS; quality-equivalent, much faster. Ignored when device is not mps or MLX is missing.
+    mlx_precision: str = 'fp32'  # Precision of the MLX backend (fp32/fp16)
+    mlx_speculate: bool = True  # MLX backend: feed likely next tokens through the same decode step and keep them only when the model samples exactly them; same output distribution, several tokens per step
+    tree_decoder: bool = True  # CUDA: re-implemented decoder whose captured step also carries a tree of guessed next tokens, kept only when the model samples exactly them; same output as the plain loop with the same random numbers, several tokens per step. Ignored when device is not cuda.
+    tree_speculate: bool = True  # Tree decoder: guess ahead (false = one token per step)
+    tree_precision: str = 'auto'  # Tree decoder: fp32 (same output as the stock loop), fp16, or auto (fp16 on GPUs with tensor cores). fp16: (half-precision weights and caches on the tensor cores; sums that decide the output stay in fp32)
 
     # Metadata settings
     bpm: Optional[int] = None  # Beats per minute of input audio

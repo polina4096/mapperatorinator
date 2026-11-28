@@ -1,15 +1,17 @@
+from __future__ import annotations
+
 import dataclasses
 import random
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Any, Iterable, Generator
+from typing import Optional, Any, Iterable, Generator, TYPE_CHECKING
 
 import numpy as np
-import pandas as pd
 import torch
-from pandas import DataFrame
 from pydub import AudioSegment
-from scipy.signal import resample_poly
+
+if TYPE_CHECKING:  # pandas and scipy.signal are slow to import and only needed by a few functions
+    from pandas import DataFrame
 
 import numpy.typing as npt
 from slider import Beatmap, HoldNote, TimingPoint
@@ -124,6 +126,7 @@ def load_web_audio(audio_decoder: Any, sample_rate: int, speed: float = 1.0, nor
 
     if speed != 1.0:
         # Resample as if the original rate were sample_rate * speed,
+        from scipy.signal import resample_poly
         samples = resample_poly(samples, sample_rate, int(sample_rate * speed)).astype(np.float32)
 
     return normalize_audio_samples(samples) if normalize else samples
@@ -228,6 +231,7 @@ def calculate_difficulty(
 
 def load_mmrs_metadata(path) -> DataFrame:
     # Loads the metadata parquet from the dataset path
+    import pandas as pd
     df = pd.read_parquet(Path(path) / "metadata.parquet")
     df["BeatmapIdx"] = df.index
     df.set_index(["BeatmapSetId", "Id"], inplace=True)

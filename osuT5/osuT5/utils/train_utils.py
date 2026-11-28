@@ -6,10 +6,8 @@ import time
 from multiprocessing.managers import Namespace
 from pathlib import Path
 
-import datasets
 import numpy as np
 import torch
-import wandb
 from accelerate import Accelerator
 from accelerate.logging import get_logger
 from torch import nn
@@ -114,6 +112,7 @@ def maybe_save_checkpoint(model, accelerator: Accelerator, args: TrainConfig, sh
 
         wandb_tracker = accelerator.get_tracker("wandb")
         if wandb_tracker is not None:
+            import wandb
             art = wandb.Artifact(
                 f"osuT5-{wandb.run.id}",
                 type="model",
@@ -457,6 +456,7 @@ def train_profiling(
         tensorboard_trace_handler(trace)
         wandb_tracker = accelerator.get_tracker("wandb")
         if wandb_tracker is not None:
+            import wandb
             wandb.save(glob.glob(f"./profiler_logs/*.pt.trace.json")[0], base_path="profiler_logs")
 
     with torch.profiler.profile(

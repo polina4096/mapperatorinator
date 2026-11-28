@@ -1,7 +1,5 @@
 import numpy as np
 import numpy.typing as npt
-from scipy.ndimage import gaussian_filter1d
-from scipy.signal import find_peaks
 from tqdm import tqdm
 
 from config import InferenceConfig
@@ -132,6 +130,8 @@ class SuperTimingGenerator:
                 last_group_type = group.event_type
 
         # Smooth and normalize histograms
+        from scipy.ndimage import gaussian_filter1d  # slow imports, only needed for super timing
+        from scipy.signal import find_peaks
         beats_hist = gaussian_filter1d(beats_hist.astype(float), 10) / iterations * 50
         measures_hist = gaussian_filter1d(measures_hist.astype(float), 10) / iterations * 50
         timing_points_hist = gaussian_filter1d(timing_points_hist.astype(float), 10) / iterations * 50

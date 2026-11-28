@@ -13,6 +13,9 @@ from tqdm import tqdm
 
 from config import InferenceConfig
 from .compiled_decode import model_generate_compiled
+from .tree_decode import model_generate_tree, precompute_encoder_outputs_tree, tree_encoder_supported, start_pass
+from .mlx_decode import (model_generate_mlx, precompute_encoder_outputs_mlx, mlx_encoder_supported,
+                         ensure_torch_device)
 from .server import InferenceClient, model_generate, model_forward, precompute_encoder_outputs
 from ..dataset.osu_parser import OsuParser
 from ..dataset.data_utils import (update_event_times, remove_events_of_type, get_hold_note_ratio,
@@ -156,6 +159,20 @@ class Processor(object):
         # inference.py disables it on other devices. When the model is an
         # InferenceClient this flag lives on the server instead.
         self.fast_decoder_loop = args.fast_decoder_loop
+        # Apple-silicon MLX backend (see mlx_decode.py); inference.py clears the flag elsewhere.
+        self.mlx = getattr(args, 'mlx', False)
+        self.mlx_precision = getattr(args, 'mlx_precision', 'fp32')
+        self.mlx_speculate = getattr(args, 'mlx_speculate', True)
+        # CUDA tree decoder (see tree_decode.py); inference.py clears the flag elsewhere.
+        self.tree_decoder = getattr(args, 'tree_decoder', False) and not isinstance(model, InferenceClient)
+        self.tree_speculate = getattr(args, 'tree_speculate', True)
+        self.tree_precision = getattr(args, "tree_precision", "fp32")
+        if self.tree_precision == "auto":
+            self.tree_precision = "fp32"
+        own_weights = not self.parallel and self.num_beams == 1 and (
+            (self.mlx and mlx_encoder_supported(model)) or (self.tree_decoder and tree_encoder_supported(model)))
+        if not isinstance(model, InferenceClient) and not own_weights:
+            ensure_torch_device(model)   # the stock PyTorch path will run: weights must be on the device
         self.last_generation_stats: dict[str, float | int] | None = None
 
     def model_generate(self, model_kwargs, **generate_kwargs: Any) -> Any:
@@ -182,11 +199,21 @@ class Processor(object):
         # decoder loop when enabled (it is captured for a fixed batch size and
         # cannot do beam search). With an InferenceClient the equivalent dispatch
         # happens on the server.
+        if self.tree_decoder:
+            # Falls back to the stock loop on its own for requests it cannot serve.
+            return model_generate_tree(self.model, self.tokenizer, model_kwargs,
+                                       generate_kwargs2 | dict(tree_speculate=self.tree_speculate,
+                                                               tree_precision=self.tree_precision))
         if (self.fast_decoder_loop
                 and isinstance(model_kwargs.get('encoder_outputs'), torch.Tensor)
                 and model_kwargs['encoder_outputs'].shape[0] == 1
                 and self.num_beams == 1):
             return model_generate_compiled(self.model, self.tokenizer, model_kwargs, generate_kwargs2)
+        if self.mlx:
+            # Falls back to the stock loop on its own for requests it cannot serve.
+            return model_generate_mlx(self.model, self.tokenizer, model_kwargs,
+                                      generate_kwargs2 | dict(mlx_precision=self.mlx_precision,
+                                                              mlx_speculate=self.mlx_speculate))
         return model_generate(self.model, self.tokenizer, model_kwargs, generate_kwargs2)
 
     def model_forward(self, model_kwargs) -> Any:
@@ -263,6 +290,8 @@ class Processor(object):
 
         generate_func = self.generate_parallel if self.parallel else self.generate_sequential
         self._reset_generation_stats()
+        if self.tree_decoder:
+            start_pass(self.model)
         if isinstance(self.model, InferenceClient):
             with self.model:
                 generate_func(**inputs)
@@ -365,6 +394,12 @@ class Processor(object):
             if song_positions is not None:
                 precompute_kwargs["song_position"] = song_positions
             enc_hidden = self.model.precompute_encoder(precompute_kwargs)  # (N, L_enc, D)
+        elif self.mlx and mlx_encoder_supported(self.model):
+            enc_hidden = precompute_encoder_outputs_mlx(
+                self.model, all_frames, self.mlx_precision, batch_size=self.max_batch_size)
+        elif self.tree_decoder and tree_encoder_supported(self.model):
+            enc_hidden = precompute_encoder_outputs_tree(
+                self.model, all_frames, self.tree_precision, batch_size=self.max_batch_size)
         else:
             with torch.no_grad():
                 enc_hidden = precompute_encoder_outputs(
@@ -1262,15 +1297,29 @@ class Processor(object):
                 break
 
     def _encode(self, events: list[Event], frame_time: float) -> torch.Tensor:
-        tokens = torch.empty((1, len(events)), dtype=torch.long)
-        timeshift_range = self.tokenizer.event_range[EventType.TIME_SHIFT]
-        for i, event in enumerate(events):
-            if event.type == EventType.TIME_SHIFT:
+        # Same tokens as tokenizer.encode per event (including its range check), built as a list:
+        # writing a torch tensor element by element and np.clip per event cost far more than this.
+        tok = self.tokenizer
+        tables = tok.__dict__.get("_encode_tables")
+        if tables is None:
+            tables = tok.__dict__["_encode_tables"] = {
+                et: (tok.event_start[et], er.min_value, er.max_value) for et, er in tok.event_range.items()}
+        ts_type = EventType.TIME_SHIFT
+        ts_start, ts_min, ts_max = tables[ts_type]
+        out = []
+        append = out.append
+        for event in events:
+            et = event.type
+            if et == ts_type:
                 value = int((event.value - frame_time) / MILISECONDS_PER_STEP)
-                value = np.clip(value, timeshift_range.min_value, timeshift_range.max_value)
-                event = Event(type=event.type, value=value)
-            tokens[0, i] = self.tokenizer.encode(event)
-        return tokens
+                append(ts_start + (ts_min if value < ts_min else ts_max if value > ts_max else value) - ts_min)
+                continue
+            entry = tables.get(et)
+            if entry is None or not entry[1] <= event.value <= entry[2]:
+                append(tok.encode(event))      # raises the tokenizer's own error
+                continue
+            append(entry[0] + event.value - entry[1])
+        return torch.tensor([out], dtype=torch.long).reshape(1, len(out))
 
     def _decode(
             self,
