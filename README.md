@@ -1,10 +1,10 @@
 # Mapperatorinator, fast inference fork
 
-A fork of [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) that generates a map for a 60s song in 1.2-2.5s on an RTX 2060 Super (20x-28x faster than upstream) and in 4-7s on an M3 Max (50x). Same model, same weights, same sampling rules.
+A fork of [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) that generates a map for a 60s song in 1.2-2.5s on an RTX 2060 Super (20x-28x faster than upstream) and in 3.5-6s on an M3 Max (60x). Same model, same weights, same sampling rules.
 
 What is different here:
 
-- On Apple silicon the audio encoder and the decode loop run on a new [MLX](https://github.com/ml-explore/mlx) backend with custom Metal kernels. A map for a 60s song generates in 4-7s on an M3 Max (50x).
+- On Apple silicon the audio encoder and the decode loop run on a new [MLX](https://github.com/ml-explore/mlx) backend with custom Metal kernels. A map for a 60s song generates in 3.5-6s on an M3 Max (60x).
 - On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60s song generates in 1.2 to 2.5s on an RTX 2060 Super (20x-28x) and in 0.35-0.8s on an RTX 5090 (19x-23x). Cards without tensor cores are covered too: a GTX 1660 Ti takes 4-6s (8x).
 - Both backends decode several tokens per step by guessing ahead and keeping only the guesses the model confirms. With the same random numbers they emit the same tokens as the stock PyTorch loop. The half precision default on RTX and GTX 16 cards is the one exception, see [Correctness](#correctness).
 - Three small tools: `quick.py` keeps the models loaded between maps, `mapset.py` generates several difficulties in one run, `known.py` tells you if the model knows a mapper or a beatmap.
@@ -149,12 +149,12 @@ Generation time is measured with the models already loaded. It covers everything
 
 |                          | Upstream | Fork  | Speedup |
 | ------------------------ | -------- | ----- | ------- |
-| M3 Max, standard         | 386 s    | 7.0 s | 55x     |
-| M3 Max, taiko            | 189 s    | 3.9 s | 49x     |
+| M3 Max, standard         | 386 s    | 5.8 s | 67x     |
+| M3 Max, taiko            | 189 s    | 3.5 s | 54x     |
 | RTX 2060 Super, standard | 49 s     | 2.5 s | 20x     |
 | RTX 2060 Super, taiko    | 33 s     | 1.2 s | 28x     |
 
-On the Mac the upstream path is the stock PyTorch loop on MPS. Its time depends a lot on the seed: the two standard seeds took 227 s and 546 s for maps of almost the same size, which makes the speedup 34x for one and 74x for the other. On the PC the upstream path is its CUDA graph loop in fp32, because the 2060 Super has no native bf16.
+On the Mac the upstream path is the stock PyTorch loop on MPS. Its time depends a lot on the seed: the two standard seeds took 227 s and 546 s for maps of almost the same size, which makes the speedup 41x for one and 89x for the other. On the PC the upstream path is its CUDA graph loop in fp32, because the 2060 Super has no native bf16.
 
 | RTX 2060 Super | PyTorch loop | Upstream default | Fork (fp32)  | Fork (fp16) |
 | -------------- | ------------ | ---------------- | ------------ | ----------- |
@@ -170,12 +170,12 @@ Five more cards were tested on machines rented from vast.ai. The machines of the
 | RTX 3060 (laptop chip), standard | 25.1 s   | 3.8 s  | 6.6x    |
 | RTX 3060 (laptop chip), taiko    | 15.0 s   | 1.4 s  | 11x     |
 | RTX 3060 Ti, standard            | 21.9 s   | 2.1 s  | 11x     |
-| RTX 3060 Ti, taiko               | 14.7 s   | 1.05 s | 14x     |
+| RTX 3060 Ti, taiko               | 14.7 s   | 1.0 s  | 14x     |
 | RTX 4080 Super, standard         | 18.1 s   | 1.8 s  | 10x     |
 | RTX 4080 Super, taiko            | 12.0 s   | 0.88 s | 14x     |
 | RTX 5090, standard               | 15.3 s   | 0.79 s | 19x     |
 | RTX 5090, taiko                  | 8.1 s    | 0.35 s | 23x     |
-| GTX 1660 Ti, standard            | 51.5 s   | 6.3 s  | 8.2x    |
+| GTX 1660 Ti, standard            | 51.5 s   | 6.2 s  | 8.3x    |
 | GTX 1660 Ti, taiko               | 29.7 s   | 3.6 s  | 8.2x    |
 
 #### New songs
@@ -184,11 +184,11 @@ The first map of a new song also has to run the two audio encoders. Upstream doe
 
 | First map of a new song  | Upstream | Fork   | Speedup |
 | ------------------------ | -------- | ------ | ------- |
-| RTX 2060 Super, standard | 49 s     | 3.1 s  | 16x     |
+| RTX 2060 Super, standard | 49 s     | 3.2 s  | 15x     |
 | RTX 2060 Super, taiko    | 33 s     | 1.8 s  | 18x     |
 | RTX 5090, standard       | 15.3 s   | 0.87 s | 18x     |
 | RTX 5090, taiko          | 8.1 s    | 0.39 s | 21x     |
-| GTX 1660 Ti, standard    | 51.5 s   | 9.5 s  | 5.4x    |
+| GTX 1660 Ti, standard    | 51.5 s   | 9.4 s  | 5.5x    |
 | GTX 1660 Ti, taiko       | 29.7 s   | 5.2 s  | 5.7x    |
 
 On the M3 Max encoding a song takes about 2 s. The GTX 1660 Ti pays the most, because without tensor cores its encoder runs in fp32.
@@ -202,7 +202,7 @@ Loading is a few seconds on either side and is paid once per process. The fork i
 | M3 Max                           | 7.8 s    | 3.0 s |
 | RTX 2060 Super                   | 6.6 s    | 5.6 s |
 
-The first map in a fresh process is also slower than the later ones, because the fork compiles its decode graphs when it first needs them. On the PC the first map takes about 2.5 s longer. On the Mac the first standard map took 16 s and the next two about 11 s each, before it settled at 7 s. Taiko on the Mac took 7 s for the first map and 4 s from the second.
+The first map in a fresh process is also slower than the later ones, because the fork compiles its decode graphs when it first needs them. On the PC the first map takes about 2.5 s longer. On the Mac the first standard map took 16 s and the next two about 11 s each, before it settled at 6 s. Taiko on the Mac took 7 s for the first map and 3.5 s from the second.
 
 So a one-off `python inference.py` run, from starting Python to the finished map, looks like this:
 
@@ -213,7 +213,7 @@ So a one-off `python inference.py` run, from starting Python to the finished map
 | RTX 2060 Super, standard | 46 s     | 11 s |
 | RTX 2060 Super, taiko    | 41 s     | 9 s  |
 
-If you generate more than one map, use `quick.py`. It keeps the process alive, so every map after the first costs only the generation time from the first table. On the PC that is 1.3 to 3.3 s per map against 9 to 11 s for separate commands.
+If you generate more than one map, use `quick.py`. It keeps the process alive, so every map after the first costs only the generation time from the first table. On the PC that is 1.2 to 2.5 s per map against 9 to 11 s for separate commands.
 
 ### Where the time was going
 
