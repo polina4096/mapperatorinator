@@ -39,7 +39,7 @@ import torch.nn.functional as F
 
 from .server import get_eos_token_id, _build_generation_stats, build_logits_processors, model_generate
 from ..event import ContextType
-from .mlx_decode import _Speculator, _token_kinds, _MonotonicState, sampler_spec, _left_pad, mlx_supported, make_speculator
+from .mlx_decode import _Speculator, _token_kinds, _spec_ranges, _MonotonicState, sampler_spec, _left_pad, mlx_supported, make_speculator
 from . import native_plan
 
 # Row counts a round is captured for, and how the guess tree is grown. A round costs a fixed
@@ -86,7 +86,7 @@ _TC_SHAPE = dict(OB_QKV=2, KS_QKV=4, OB_OUT=1, KS_OUT=4, OB_FC1=2, KS_FC1=4, OB_
 # the memory bandwidth as a whole but by what one SM can request per unit of time and by the
 # latency of each request, so the same work goes to more and smaller blocks and warps: measured
 # on an RTX 5090, 0.51 -> 0.42 ms for a round of 16 rows.
-_TC_SHAPE_MANY_SMS = dict(KS_QKV=8, KS_OUT=8, OB_FC1=1, KS_FC2=12, ASPLIT=8)
+_TC_SHAPE_MANY_SMS = dict(KS_QKV=8, KS_OUT=12, OB_FC1=1, KS_FC2=12, ASPLIT=14)
 _TC_SHAPE_ENV = {kv.split("=")[0]: int(kv.split("=")[1]) for kv in filter(None, os.environ.get("TREE_TC_SHAPE", "").split(","))}
 
 
@@ -337,6 +337,237 @@ extern "C" __global__ void enc_rope(const wt* qkv, const float* cosT, const floa
 '''
 
 
+# Exact FP32 TN SGEMM: C[M, N] = A[M, K] @ B[N, K]^T + bias[N] (mode 0), + C (mode 1), gelu (mode 2).
+# Block 128x128, BK=16, 256 threads (16x16), each thread computes an 8x8 tile.
+# Handles arbitrary M (bounds-checked), N multiple of 128, K multiple of 16.
+_SGEMM_128_SRC = r"""
+extern "C" __global__ void __launch_bounds__(256, 2)
+sgemm_128x128(const float* __restrict__ A, const float* __restrict__ B,
+              const float* __restrict__ bias, float* __restrict__ C,
+              int M, int N, int K, int mode) {
+    int grid_m = (M + 127) >> 7;
+    int grid_n = N >> 7;
+    int bid = blockIdx.x + blockIdx.y * gridDim.x;
+    int sw = 4;
+    int blk_per_grp = grid_m * sw;
+    int grp = bid / blk_per_grp;
+    int first_n = grp * sw;
+    int cur_sw = (first_n + sw <= grid_n) ? sw : (grid_n - first_n);
+    int in_grp = bid - grp * blk_per_grp;
+    int bm = in_grp / cur_sw;
+    int bn = first_n + (in_grp % cur_sw);
+
+    int m0 = bm * 128;
+    int n0 = bn * 128;
+    int tid = threadIdx.x;
+    int tx = tid & 15;
+    int ty = tid >> 4;
+
+    __shared__ float sA[16][128 + 4];
+    __shared__ float sB[16][128 + 4];
+
+    float acc[8][8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc[i][j] = 0.f;
+
+    int lr0 = tid >> 2;
+    int lk = (tid & 3) * 4;
+
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        int mr0 = m0 + lr0;
+        int mr1 = mr0 + 64;
+        F4 a0 = (mr0 < M) ? *(const F4*) (A + (size_t) mr0 * K + k0 + lk) : F4{0.f, 0.f, 0.f, 0.f};
+        F4 a1 = (mr1 < M) ? *(const F4*) (A + (size_t) mr1 * K + k0 + lk) : F4{0.f, 0.f, 0.f, 0.f};
+        sA[lk + 0][lr0] = a0.a; sA[lk + 1][lr0] = a0.b; sA[lk + 2][lr0] = a0.c; sA[lk + 3][lr0] = a0.d;
+        sA[lk + 0][lr0 + 64] = a1.a; sA[lk + 1][lr0 + 64] = a1.b; sA[lk + 2][lr0 + 64] = a1.c; sA[lk + 3][lr0 + 64] = a1.d;
+
+        int nr0 = n0 + lr0;
+        int nr1 = nr0 + 64;
+        F4 b0 = *(const F4*) (B + (size_t) nr0 * K + k0 + lk);
+        F4 b1 = *(const F4*) (B + (size_t) nr1 * K + k0 + lk);
+        sB[lk + 0][lr0] = b0.a; sB[lk + 1][lr0] = b0.b; sB[lk + 2][lr0] = b0.c; sB[lk + 3][lr0] = b0.d;
+        sB[lk + 0][lr0 + 64] = b1.a; sB[lk + 1][lr0 + 64] = b1.b; sB[lk + 2][lr0 + 64] = b1.c; sB[lk + 3][lr0 + 64] = b1.d;
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < 16; kk++) {
+            F4 av0 = *(const F4*) (&sA[kk][ty * 4]);
+            F4 av1 = *(const F4*) (&sA[kk][ty * 4 + 64]);
+            F4 bv0 = *(const F4*) (&sB[kk][tx * 4]);
+            F4 bv1 = *(const F4*) (&sB[kk][tx * 4 + 64]);
+            float ar[8] = {av0.a, av0.b, av0.c, av0.d, av1.a, av1.b, av1.c, av1.d};
+            float br[8] = {bv0.a, bv0.b, bv0.c, bv0.d, bv1.a, bv1.b, bv1.c, bv1.d};
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                #pragma unroll
+                for (int j = 0; j < 8; j++)
+                    acc[i][j] = __fmaf_rn(ar[i], br[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+
+    F4 bb0 = bias ? *(const F4*) (bias + n0 + tx * 4) : F4{0.f, 0.f, 0.f, 0.f};
+    F4 bb1 = bias ? *(const F4*) (bias + n0 + tx * 4 + 64) : F4{0.f, 0.f, 0.f, 0.f};
+    float b_arr[8] = {bb0.a, bb0.b, bb0.c, bb0.d, bb1.a, bb1.b, bb1.c, bb1.d};
+
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int r = m0 + (i < 4 ? (ty * 4 + i) : (ty * 4 + 64 + i - 4));
+        if (r >= M) continue;
+        #pragma unroll
+        for (int half = 0; half < 2; half++) {
+            int c = n0 + tx * 4 + half * 64;
+            float v0 = acc[i][half * 4 + 0] + b_arr[half * 4 + 0];
+            float v1 = acc[i][half * 4 + 1] + b_arr[half * 4 + 1];
+            float v2 = acc[i][half * 4 + 2] + b_arr[half * 4 + 2];
+            float v3 = acc[i][half * 4 + 3] + b_arr[half * 4 + 3];
+            F4* dst = (F4*) (C + (size_t) r * N + c);
+            if (mode == 1) {
+                F4 prev = *dst;
+                v0 += prev.a; v1 += prev.b; v2 += prev.c; v3 += prev.d;
+            } else if (mode == 2) {
+                v0 = 0.5f * v0 * (1.f + erff(v0 * 0.70710678118654752f));
+                v1 = 0.5f * v1 * (1.f + erff(v1 * 0.70710678118654752f));
+                v2 = 0.5f * v2 * (1.f + erff(v2 * 0.70710678118654752f));
+                v3 = 0.5f * v3 * (1.f + erff(v3 * 0.70710678118654752f));
+            }
+            *dst = F4{v0, v1, v2, v3};
+        }
+    }
+}
+"""
+
+_ENC_KERNELS_F32 = r"""
+struct __align__(16) F4 { float a, b, c, d; };
+#define HD (H * D)
+extern "C" __global__ void enc_norm_f32(const float* __restrict__ x, const float* __restrict__ weight,
+                                        float* __restrict__ out, int rows, float eps) {
+    int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    const F4* xr = (const F4*) (x + (size_t) r * DM);
+    F4 v[DM / 128];
+    #pragma unroll
+    for (int i = 0; i < DM / 128; i++) v[i] = xr[lane + 32 * i];
+    float a = 0.f;
+    #pragma unroll
+    for (int i = 0; i < DM / 128; i++) a += v[i].a * v[i].a + v[i].b * v[i].b + v[i].c * v[i].c + v[i].d * v[i].d;
+    for (int k = 16; k > 0; k >>= 1) a += __shfl_xor_sync(0xffffffffu, a, k);
+    float sc = rsqrtf(a / DM + eps);
+    F4* hr = (F4*) (out + (size_t) r * DM);
+    #pragma unroll
+    for (int i = 0; i < DM / 128; i++) {
+        int at = 4 * (lane + 32 * i);
+        float w0 = 1.f, w1 = 1.f, w2 = 1.f, w3 = 1.f;
+        if (weight) {
+            F4 wv = *(const F4*) (weight + at);
+            w0 = wv.a; w1 = wv.b; w2 = wv.c; w3 = wv.d;
+        }
+        hr[lane + 32 * i] = F4{v[i].a * sc * w0, v[i].b * sc * w1, v[i].c * sc * w2, v[i].d * sc * w3};
+    }
+}
+extern "C" __global__ void enc_rope_f32(const float* __restrict__ qkv, const float* __restrict__ cosT,
+                                        const float* __restrict__ sinT, float* __restrict__ q,
+                                        float* __restrict__ k, float* __restrict__ v, int P) {
+    int n = blockIdx.y, b = n / P, p = n % P;
+    int u = blockIdx.x * blockDim.x + threadIdx.x;
+    if (u >= H * (D / 2)) return;
+    int h = u / (D / 2), j = u % (D / 2);
+    const float* row = qkv + (size_t) n * 3 * HD;
+    int e0 = h * D + j, e1 = e0 + D / 2;
+    float c0 = cosT[p * D + j], s0 = sinT[p * D + j], c1 = cosT[p * D + j + D / 2], s1 = sinT[p * D + j + D / 2];
+    float q0 = row[e0], q1 = row[e1], k0 = row[HD + e0], k1 = row[HD + e1];
+    size_t o = (((size_t) b * H + h) * P + p) * D;
+    q[o + j] = q0 * c0 + q1 * s0;
+    q[o + j + D / 2] = q1 * c1 + q0 * s1;
+    k[o + j] = k0 * c0 + k1 * s0;
+    k[o + j + D / 2] = k1 * c1 + k0 * s1;
+    v[o + j] = row[2 * HD + e0];
+    v[o + j + D / 2] = row[2 * HD + e1];
+}
+"""
+
+_PF_SOFT_KERNELS = r"""
+struct __align__(16) F4 { float a, b, c, d; };
+#ifdef C16
+typedef unsigned short ct;
+__device__ __forceinline__ ct STC(float f) { ct h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h; }
+#else
+typedef float ct;
+__device__ __forceinline__ ct STC(float f) { return f; }
+#endif
+#define HD (H * D)
+
+extern "C" __global__ void pf_norm_f32(const float* __restrict__ x, float* __restrict__ out, int rows, float eps) {
+    int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    const F4* xr = (const F4*) (x + (size_t) r * DM);
+    F4 v[DM / 128];
+    #pragma unroll
+    for (int i = 0; i < DM / 128; i++) v[i] = xr[lane + 32 * i];
+    float a = 0.f;
+    #pragma unroll
+    for (int i = 0; i < DM / 128; i++) a += v[i].a * v[i].a + v[i].b * v[i].b + v[i].c * v[i].c + v[i].d * v[i].d;
+    for (int k = 16; k > 0; k >>= 1) a += __shfl_xor_sync(0xffffffffu, a, k);
+    float sc = rsqrtf(a / DM + eps);
+    F4* hr = (F4*) (out + (size_t) r * DM);
+    #pragma unroll
+    for (int i = 0; i < DM / 128; i++)
+        hr[lane + 32 * i] = F4{v[i].a * sc, v[i].b * sc, v[i].c * sc, v[i].d * sc};
+}
+extern "C" __global__ void pf_rope_soft(const float* __restrict__ qkv, const float* __restrict__ cosT,
+                                        const float* __restrict__ sinT, float* __restrict__ q,
+                                        float* __restrict__ kf, float* __restrict__ vf,
+                                        ct* __restrict__ Kc, ct* __restrict__ Vc, int layer, int P) {
+    int n = blockIdx.y, b = n / P, p = n % P;
+    int u = blockIdx.x * blockDim.x + threadIdx.x;
+    if (u >= H * (D / 2)) return;
+    int h = u / (D / 2), j = u % (D / 2);
+    const float* row = qkv + (size_t) n * 3 * HD;
+    int e0 = h * D + j, e1 = e0 + D / 2;
+    float c0 = cosT[p * D + j], s0 = sinT[p * D + j], c1 = cosT[p * D + j + D / 2], s1 = sinT[p * D + j + D / 2];
+    float q0 = row[e0], q1 = row[e1], k0 = row[HD + e0], k1 = row[HD + e1], v0 = row[2 * HD + e0], v1 = row[2 * HD + e1];
+    float rq0 = q0 * c0 + q1 * s0, rq1 = q1 * c1 + q0 * s1;
+    float rk0 = k0 * c0 + k1 * s0, rk1 = k1 * c1 + k0 * s1;
+    size_t qo = (((size_t) b * H + h) * P + p) * D;
+    q[qo + j] = rq0;
+    q[qo + j + D / 2] = rq1;
+    if (kf) {
+        kf[qo + j] = rk0;
+        kf[qo + j + D / 2] = rk1;
+        vf[qo + j] = v0;
+        vf[qo + j + D / 2] = v1;
+    }
+    size_t ko = ((((size_t) b * NL + layer) * H + h) * TC + p) * D;
+    Kc[ko + j] = STC(rk0);
+    Kc[ko + j + D / 2] = STC(rk1);
+    Vc[ko + j] = STC(v0);
+    Vc[ko + j + D / 2] = STC(v1);
+}
+extern "C" __global__ void pf_heads_f32(const float* __restrict__ y, float* __restrict__ q, int P) {
+    int n = blockIdx.y, b = n / P, p = n % P;
+    int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= HD) return;
+    q[(((size_t) b * H + e / D) * P + p) * D + e % D] = y[(size_t) n * HD + e];
+}
+extern "C" __global__ void pf_ckv_split(const float* __restrict__ ckv, ct* __restrict__ cK, ct* __restrict__ cV,
+                                        float* __restrict__ ck32, float* __restrict__ cv32, int S) {
+    int s = blockIdx.x, lh = blockIdx.y, d = threadIdx.x;
+    int layer = lh / H, h = lh % H;
+    size_t src = ((((size_t) s * NL + layer) * 2) * H + h) * D + d;
+    float kv0 = ckv[src], kv1 = ckv[src + HD];
+    size_t dst = ((size_t) lh * S + s) * D + d;
+    cK[dst] = STC(kv0);
+    cV[dst] = STC(kv1);
+    if (ck32) {
+        ck32[dst] = kv0;
+        cv32[dst] = kv1;
+    }
+}
+"""
+
+
 class TreeEncoder:
     """The VarWhisper encoder (conv stem + transformer) re-implemented from the model's weights.
 
@@ -387,7 +618,9 @@ class TreeEncoder:
         self.sin = (torch.cat([-freqs.sin(), freqs.sin()], dim=-1) * scaling).to(dev, self.dtype)
         self.perm = torch.cat([torch.arange(half, 2 * half), torch.arange(half)]).to(dev)
         # fp16 on CUDA: fused kernels and fp32 residual adds (see _ENC_KERNELS)
+        # fp32 on non-TC CUDA GPUs: fused norm/RoPE/unheads + exact fp32 sgemm_128x128 for N=d projections
         self.mod = None
+        self.mod_f32 = None
         if self.half and dev.type == "cuda" and _USE_KERNELS and self.D == 64:
             try:
                 from . import cukern
@@ -399,6 +632,18 @@ class TreeEncoder:
             except Exception as e:
                 print(f"Tree encoder: fused kernels are unavailable ({e}); using PyTorch operations.")
                 self.mod = None
+        elif (not self.half and dev.type == "cuda" and _USE_KERNELS and not _tc_capable(dev)
+              and self.D == 64 and bcfg.d_model % 128 == 0 and _env("TREE_ENC_SOFT", "1") != "0"):
+            try:
+                from . import cukern
+                self.mod_f32 = cukern.Module(_ENC_KERNELS_F32 + _SGEMM_128_SRC,
+                                             dict(H=self.H, D=self.D, DM=bcfg.d_model))
+                self.cos32 = self.cos.float().contiguous()
+                self.sin32 = self.sin.float().contiguous()
+                self.final_norm32 = self.final_norm.contiguous()
+            except Exception as e:
+                print(f"Tree encoder: fp32 fused kernels are unavailable ({e}); using PyTorch operations.")
+                self.mod_f32 = None
 
     def _scale(self, x):
         """rsqrt(mean(x^2) + eps) per row, from one pass over x."""
@@ -434,13 +679,39 @@ class TreeEncoder:
         k("enc_norm")((nblk,), (256,), x2, pending, self.final_norm32, out, rows, self.eps)
         return out.view(B, P, d)
 
+    def _forward_fused_f32(self, x):
+        """Exact-fp32 transformer for non-TC GPUs: fused norm/RoPE/unheads, cuBLAS for wide
+        projections (qkv, fc1) and sgemm_128x128 (with fused residual) for narrow ones (sa_o, fc2)."""
+        B, P, d = x.shape
+        H, D = self.H, self.D
+        HD, rows = H * D, B * P
+        k = self.mod_f32.kernel
+        x2 = x.reshape(rows, d)
+        xh = torch.empty((rows, d), dtype=torch.float32, device=x.device)
+        q = torch.empty((B, H, P, D), dtype=torch.float32, device=x.device)
+        kk, vv = torch.empty_like(q), torch.empty_like(q)
+        nblk = -(-rows // 8)
+        gm = -(-rows // 128)
+        for L in self.layers:
+            k("enc_norm_f32")((nblk,), (256,), x2, None, xh, rows, self.eps)
+            qkv = F.linear(xh, L.qkv_w, L.qkv_b)
+            k("enc_rope_f32")((-(-(H * D // 2) // 128), rows), (128,), qkv, self.cos32, self.sin32, q, kk, vv, P)
+            o = F.scaled_dot_product_attention(q, kk, vv, scale=1.0).transpose(1, 2).reshape(rows, HD).contiguous()
+            k("sgemm_128x128")((gm, d // 128), (256,), o, L.sa_o_w, L.sa_o_b, x2, rows, d, HD, 1)
+            k("enc_norm_f32")((nblk,), (256,), x2, None, xh, rows, self.eps)
+            f = F.gelu(F.linear(xh, L.fc1_w, L.fc1_b))
+            k("sgemm_128x128")((gm, d // 128), (256,), f, L.fc2_w, L.fc2_b, x2, rows, d, L.fc2_w.shape[1], 1)
+        out = torch.empty((rows, d), dtype=torch.float32, device=x.device)
+        k("enc_norm_f32")((nblk,), (256,), x2, self.final_norm32, out, rows, self.eps)
+        return out.view(B, P, d)
+
     @torch.no_grad()
     def __call__(self, mel):
         """mel: (B, frames, n_mels) fp32 -> (B, frames // 2, d_model) in the storage type."""
-        if self.mod is not None:
+        if self.mod is not None or self.mod_f32 is not None:
             x = F.gelu(F.conv1d(mel.transpose(1, 2), self.c1_w, self.c1_b, padding=1))
             x = F.gelu(F.conv1d(x, self.c2_w, self.c2_b, stride=2, padding=1)).transpose(1, 2).contiguous()
-            return self._forward_fused(x)
+            return self._forward_fused(x) if self.mod is not None else self._forward_fused_f32(x)
         H, D = self.H, self.D
         x = F.gelu(F.conv1d(mel.transpose(1, 2), self.c1_w, self.c1_b, padding=1))
         x = F.gelu(F.conv1d(x, self.c2_w, self.c2_b, stride=2, padding=1)).transpose(1, 2).contiguous()   # (B, P, d): fp32 residual
@@ -1121,6 +1392,375 @@ extern "C" __global__ void self_attend_sum_t(const float* part, const float* sta
 extern "C" __global__ void cross_attend_sum_t(const float* part, const float* stat, const i64* gi, float* ot) {
     attend_sum_t<NROWS, QN, SE>(part, stat, ot, SE);
 }
+
+// ---- optimized plain-FMA attention kernels (_round_soft, R <= 8 / N <= 8) -----------------------
+#if defined(W16) || defined(C16)
+#define SOFT_EXP(x) __expf(x)
+#else
+#define SOFT_EXP(x) expf(x)
+#endif
+#ifndef AT_WARPS
+#define AT_WARPS 1
+#endif
+
+// 1-warp-per-segment attend kernel: zero __syncthreads(), C4 V loads (128B coalesced), 4 dims x QX rows outer product.
+template <int QX, int SLOTS>
+__device__ __forceinline__ void attend_v5_impl(const float* __restrict__ S, const ct* __restrict__ Vg,
+                                               float* __restrict__ part, float* __restrict__ stat, int len) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int seg = blockIdx.x * AT_WARPS + warp;
+    int g = blockIdx.y;
+    if (seg * SEG >= len) return;
+
+    __shared__ F4 w4_all[AT_WARPS][SEG * (QX / 4)];
+    F4* w4 = w4_all[warp];
+
+    int t0 = seg * SEG + lane;
+    int t1 = seg * SEG + 32 + lane;
+    const float* sp0 = S + ((size_t) g * SLOTS + t0) * QX;
+    const float* sp1 = S + ((size_t) g * SLOTS + t1) * QX;
+
+    float s0[QX], s1[QX], m[QX];
+    #pragma unroll
+    for (int k = 0; k < QX / 4; k++) {
+        F4 v0 = {-INF, -INF, -INF, -INF}, v1 = {-INF, -INF, -INF, -INF};
+        if (t0 < len) v0 = *(const F4*) (sp0 + 4 * k);
+        if (t1 < len) v1 = *(const F4*) (sp1 + 4 * k);
+        s0[4 * k] = v0.a; s0[4 * k + 1] = v0.b; s0[4 * k + 2] = v0.c; s0[4 * k + 3] = v0.d;
+        s1[4 * k] = v1.a; s1[4 * k + 1] = v1.b; s1[4 * k + 2] = v1.c; s1[4 * k + 3] = v1.d;
+    }
+    #pragma unroll
+    for (int r = 0; r < QX; r++) {
+        float mr = fmaxf(s0[r], s1[r]);
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) mr = fmaxf(mr, __shfl_xor_sync(0xffffffffu, mr, sh));
+        m[r] = mr;
+    }
+    float z[QX];
+    #pragma unroll
+    for (int k = 0; k < QX / 4; k++) {
+        float e0a = m[4*k+0] == -INF ? 0.f : SOFT_EXP(s0[4*k+0] - m[4*k+0]);
+        float e0b = m[4*k+1] == -INF ? 0.f : SOFT_EXP(s0[4*k+1] - m[4*k+1]);
+        float e0c = m[4*k+2] == -INF ? 0.f : SOFT_EXP(s0[4*k+2] - m[4*k+2]);
+        float e0d = m[4*k+3] == -INF ? 0.f : SOFT_EXP(s0[4*k+3] - m[4*k+3]);
+        float e1a = m[4*k+0] == -INF ? 0.f : SOFT_EXP(s1[4*k+0] - m[4*k+0]);
+        float e1b = m[4*k+1] == -INF ? 0.f : SOFT_EXP(s1[4*k+1] - m[4*k+1]);
+        float e1c = m[4*k+2] == -INF ? 0.f : SOFT_EXP(s1[4*k+2] - m[4*k+2]);
+        float e1d = m[4*k+3] == -INF ? 0.f : SOFT_EXP(s1[4*k+3] - m[4*k+3]);
+        w4[lane * (QX / 4) + k] = F4{e0a, e0b, e0c, e0d};
+        w4[(lane + 32) * (QX / 4) + k] = F4{e1a, e1b, e1c, e1d};
+        z[4*k+0] = e0a + e1a;
+        z[4*k+1] = e0b + e1b;
+        z[4*k+2] = e0c + e1c;
+        z[4*k+3] = e0d + e1d;
+    }
+    #pragma unroll
+    for (int r = 0; r < QX; r++) {
+        float zr = z[r];
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) zr += __shfl_xor_sync(0xffffffffu, zr, sh);
+        z[r] = zr;
+    }
+    size_t at = (size_t) g * (SLOTS / SEG) + seg;
+    if (lane == 0) {
+        float* st = stat + at * 2 * QX;
+        #pragma unroll
+        for (int r = 0; r < QX; r++) { st[r] = m[r]; st[QX + r] = z[r]; }
+    }
+    __syncwarp();
+
+    int part_d = lane & 15;
+    int half = lane >> 4;
+    float acc[QX][4];
+    #pragma unroll
+    for (int r = 0; r < QX; r++) { acc[r][0] = 0.f; acc[r][1] = 0.f; acc[r][2] = 0.f; acc[r][3] = 0.f; }
+
+    int i_start = half * 32;
+    int i_end = len - seg * SEG;
+    if (i_end > i_start + 32) i_end = i_start + 32;
+    const ct* vbase = Vg + (size_t) seg * SEG * D + 4 * part_d;
+    for (int i = i_start; i < i_end; i++) {
+        C4 vv = *(const C4*) (vbase + (size_t) i * D);
+        float v0 = LDC(vv.a), v1 = LDC(vv.b), v2 = LDC(vv.c), v3 = LDC(vv.d);
+        #pragma unroll
+        for (int k = 0; k < QX / 4; k++) {
+            F4 wv = w4[i * (QX / 4) + k];
+            acc[4*k+0][0] = __fmaf_rn(wv.a, v0, acc[4*k+0][0]);
+            acc[4*k+0][1] = __fmaf_rn(wv.a, v1, acc[4*k+0][1]);
+            acc[4*k+0][2] = __fmaf_rn(wv.a, v2, acc[4*k+0][2]);
+            acc[4*k+0][3] = __fmaf_rn(wv.a, v3, acc[4*k+0][3]);
+
+            acc[4*k+1][0] = __fmaf_rn(wv.b, v0, acc[4*k+1][0]);
+            acc[4*k+1][1] = __fmaf_rn(wv.b, v1, acc[4*k+1][1]);
+            acc[4*k+1][2] = __fmaf_rn(wv.b, v2, acc[4*k+1][2]);
+            acc[4*k+1][3] = __fmaf_rn(wv.b, v3, acc[4*k+1][3]);
+
+            acc[4*k+2][0] = __fmaf_rn(wv.c, v0, acc[4*k+2][0]);
+            acc[4*k+2][1] = __fmaf_rn(wv.c, v1, acc[4*k+2][1]);
+            acc[4*k+2][2] = __fmaf_rn(wv.c, v2, acc[4*k+2][2]);
+            acc[4*k+2][3] = __fmaf_rn(wv.c, v3, acc[4*k+2][3]);
+
+            acc[4*k+3][0] = __fmaf_rn(wv.d, v0, acc[4*k+3][0]);
+            acc[4*k+3][1] = __fmaf_rn(wv.d, v1, acc[4*k+3][1]);
+            acc[4*k+3][2] = __fmaf_rn(wv.d, v2, acc[4*k+3][2]);
+            acc[4*k+3][3] = __fmaf_rn(wv.d, v3, acc[4*k+3][3]);
+        }
+    }
+    float* o = part + at * QX * D + 4 * part_d;
+    #pragma unroll
+    for (int r = 0; r < QX; r++) {
+        float a0 = acc[r][0] + __shfl_xor_sync(0xffffffffu, acc[r][0], 16);
+        float a1 = acc[r][1] + __shfl_xor_sync(0xffffffffu, acc[r][1], 16);
+        float a2 = acc[r][2] + __shfl_xor_sync(0xffffffffu, acc[r][2], 16);
+        float a3 = acc[r][3] + __shfl_xor_sync(0xffffffffu, acc[r][3], 16);
+        if (half == 0) *(F4*) (o + r * D) = F4{a0, a1, a2, a3};
+    }
+}
+extern "C" __global__ void self_attend_v5(const float* S, const ct* Vc, const i64* gi, float* part, float* stat, int layer) {
+    int g = blockIdx.y;
+    attend_v5_impl<QR, TC>(S, Vc + (((size_t) (g / H) * NL + layer) * H + g % H) * TC * D, part, stat, (int) (gi[0] + R));
+}
+extern "C" __global__ void cross_attend_v5(const float* S, const ct* cV, const i64* gi, float* part, float* stat, int layer) {
+    attend_v5_impl<QN, SE>(S, cV + ((size_t) layer * H + blockIdx.y) * SE * D, part, stat, SE);
+}
+
+// Coalesced-read + coalesced-write attend_sum_t via shared memory transpose.
+template <bool SELF, int RX, int QX, int SLOTS>
+__device__ __forceinline__ void attend_sum_t_v5_impl(const float* __restrict__ part, const float* __restrict__ stat,
+                                                     float* __restrict__ ot, int len) {
+    int h = blockIdx.x;
+    int d_base = blockIdx.y * 32;
+    int d_loc = threadIdx.x & 31;
+    int rg = threadIdx.x >> 5;
+    int d = d_base + d_loc;
+
+    __shared__ float sm[32][SRP + 1];
+
+    if (rg < NROWS) {
+        int g = SELF ? ((rg / R) * H + h) : h;
+        int r = SELF ? (rg % R) : rg;
+        int nseg = (len + SEG - 1) / SEG;
+        const float* st = stat + (size_t) g * (SLOTS / SEG) * 2 * QX + r;
+        const float* p = part + ((size_t) g * (SLOTS / SEG) * QX + r) * D + d;
+        float top = -INF;
+        for (int seg = 0; seg < nseg; seg++) top = fmaxf(top, st[seg * 2 * QX]);
+        float tot = 0.f, z = 0.f;
+        for (int seg = 0; seg < nseg; seg++) {
+            float ms = st[seg * 2 * QX];
+            float sc = ms == -INF ? 0.f : SOFT_EXP(ms - top);
+            tot = __fmaf_rn(sc, p[(size_t) seg * QX * D], tot);
+            z = __fmaf_rn(sc, st[seg * 2 * QX + QX], z);
+        }
+        sm[d_loc][rg] = tot / z;
+    }
+    __syncthreads();
+
+    int total = 32 * SRP;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        int dd = i / SRP;
+        int rr = i % SRP;
+        ot[(size_t) (h * D + d_base + dd) * SRP + rr] = (rr < NROWS) ? sm[dd][rr] : 0.f;
+    }
+}
+extern "C" __global__ void self_attend_sum_t_v5(const float* part, const float* stat, const i64* gi, float* ot) {
+    attend_sum_t_v5_impl<true, R, QR, TC>(part, stat, ot, (int) (gi[0] + R));
+}
+extern "C" __global__ void cross_attend_sum_t_v5(const float* part, const float* stat, const i64* gi, float* ot) {
+    attend_sum_t_v5_impl<false, NROWS, QN, SE>(part, stat, ot, SE);
+}
+
+// The whole sampling step of a row, one block (256 threads) per row: the logits processors (as
+// process_rows), softmax, the top-p cut and the inverse-CDF draw with the row's uniform, as
+// compiled_decode._sample does it. Only tokens with a probability of at least CAND_P can be in the
+// nucleus when the rest is lighter than 1 - top_p, so just those are sorted; when that does not
+// hold, or there are more than CAND of them, the token is -1 and the host draws exactly.
+#define SPT ((VOC + 255) / 256)
+#define CAND 1024
+#define CAND_P 1e-5f
+__device__ __forceinline__ float block_max(float v, float* red) {
+    for (int k = 16; k > 0; k >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, k));
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    v = red[0];
+    for (int w = 1; w < 8; w++) v = fmaxf(v, red[w]);
+    return v;
+}
+__device__ __forceinline__ float block_sum(float v, float* red) {
+    for (int k = 16; k > 0; k >>= 1) v += __shfl_xor_sync(0xffffffffu, v, k);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    v = 0.f;
+    for (int w = 0; w < 8; w++) v += red[w];
+    return v;
+}
+extern "C" __global__ void __launch_bounds__(256)
+sample_rows(const float* logits, float* scores, i64* out, const i64* gi, const float* gf, const float* bias,
+            int ts_lo, float temperature, int lb_start, int lb_end, int ts_end, int eos, float top_p, int do_sample) {
+    int r = blockIdx.x, tid = threadIdx.x;
+    __shared__ float red[8];
+    __shared__ float ck[CAND];
+    __shared__ int ci[CAND];
+    __shared__ int ncand, pick;
+    i64 last = gi[O_TS + r];
+    bool active = gi[O_ACT + r] != 0;
+    const float* lc = logits + (size_t) r * VPAD;
+    float v[SPT];
+    float m = -INF;
+    for (int j = 0; j < SPT; j++) {
+        int id = tid + 256 * j;
+        float x = -INF;
+        if (id < VOC) {
+            x = lc[id];
+#if NB > 1
+            float xn = lc[(size_t) R * VPAD + id];
+            x = xn + (x - xn) * gf[O_SCALE];
+#endif
+            if (id >= ts_lo && id < last && active) x = -INF;
+            if (bias) x += bias[id];
+            x = x / temperature;
+            if (id >= lb_start && id < ts_end) m = fmaxf(m, x);
+        }
+        v[j] = x;
+    }
+    if (lb_end > lb_start) {     // LookbackBiasLogitsWarper: needs the log-sum-exp of the time tokens
+        m = block_max(m, red);
+        float st = 0.f, sa = 0.f;
+        for (int j = 0; j < SPT; j++) {
+            int id = tid + 256 * j;
+            if (id >= lb_start && id < ts_end && v[j] > -INF) {
+                float e = expf(v[j] - m);
+                st += e;
+                if (id >= lb_end) sa += e;
+            }
+        }
+        st = block_sum(st, red);
+        sa = block_sum(sa, red);
+        bool has = sa > 0.f;
+        float time_mass = st > 0.f ? m + logf(st) : -INF;
+        float shift = has ? logf(st) - logf(sa) : 0.f;
+        for (int j = 0; j < SPT; j++) {
+            int id = tid + 256 * j;
+            if (id >= lb_start && id < lb_end) v[j] = -INF;
+            else if (id >= lb_end && id < ts_end) v[j] += shift;
+            else if (id == eos && !has) {
+                float a = fmaxf(v[j], time_mass), b = fminf(v[j], time_mass);
+                v[j] = a == -INF ? -INF : a + log1pf(expf(b - a));
+            }
+        }
+    }
+    float* so = scores + (size_t) r * VOC;
+    float mx = -INF;
+    int amax = 0x7fffffff;
+    for (int j = 0; j < SPT; j++) {
+        int id = tid + 256 * j;
+        if (id < VOC) {
+            so[id] = v[j];
+            if (v[j] > mx) { mx = v[j]; amax = id; }
+        }
+    }
+    float M = block_max(mx, red);
+    if (!do_sample) {      // greedy: the first index of the maximum
+        int cand = mx == M ? amax : 0x7fffffff;
+        for (int k = 16; k > 0; k >>= 1) cand = min(cand, __shfl_xor_sync(0xffffffffu, cand, k));
+        __syncthreads();
+        if ((tid & 31) == 0) red[tid >> 5] = __int_as_float(cand);
+        __syncthreads();
+        if (tid == 0) {
+            int best = __float_as_int(red[0]);
+            for (int w = 1; w < 8; w++) best = min(best, __float_as_int(red[w]));
+            out[r] = best;
+        }
+        return;
+    }
+    float z = 0.f;
+    for (int j = 0; j < SPT; j++) {
+        v[j] = expf(v[j] - M);          // -inf -> 0
+        z += v[j];
+    }
+    z = block_sum(z, red);
+    float inv = 1.f / z;
+    if (tid == 0) ncand = 0;
+    __syncthreads();
+    float cmass = 0.f;
+    for (int j = 0; j < SPT; j++) {
+        int id = tid + 256 * j;
+        float p = v[j] * inv;
+        if (id < VOC && p >= CAND_P) {
+            int at = atomicAdd(&ncand, 1);
+            if (at < CAND) { ck[at] = p; ci[at] = id; }
+            cmass += p;
+        }
+    }
+    cmass = block_sum(cmass, red);
+    int n = ncand;
+    if (n > CAND || cmass <= top_p) {
+        if (tid == 0) out[r] = -1;
+        return;
+    }
+    int n2 = 1;
+    while (n2 < n) n2 <<= 1;
+    for (int i = n + tid; i < n2; i += 256) { ck[i] = -1.f; ci[i] = 0x7fffffff; }
+    __syncthreads();
+    // bitonic sort: probability descending, token id ascending among equals
+    for (int size = 2; size <= n2; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < n2 / 2; i += 256) {
+                int lo = 2 * i - (i & (stride - 1)), hi = lo + stride;
+                bool desc = (lo & size) == 0;
+                float a = ck[lo], b = ck[hi];
+                int ia = ci[lo], ib = ci[hi];
+                bool a_first = a > b || (a == b && ia < ib);
+                if (a_first != desc) { ck[lo] = b; ck[hi] = a; ci[lo] = ib; ci[hi] = ia; }
+            }
+            __syncthreads();
+        }
+    // inclusive prefix sums of the sorted probabilities, in place (4 per thread, then across threads)
+    float loc[4];
+    float run = 0.f;
+    for (int k = 0; k < 4; k++) {
+        int i = tid * 4 + k;
+        float p = i < n ? ck[i] : 0.f;
+        run += p;
+        loc[k] = run;
+    }
+    float incl = run;
+    for (int k = 1; k < 32; k <<= 1) {
+        float y = __shfl_up_sync(0xffffffffu, incl, k);
+        if ((tid & 31) >= k) incl += y;
+    }
+    __syncthreads();
+    if ((tid & 31) == 31) red[tid >> 5] = incl;
+    __syncthreads();
+    float before_warp = 0.f;
+    for (int w = 0; w < (tid >> 5); w++) before_warp += red[w];
+    float base = before_warp + incl - run;
+    __syncthreads();
+    for (int k = 0; k < 4; k++) {
+        int i = tid * 4 + k;
+        if (i < CAND) ck[i] = i < n ? base + loc[k] : 1e30f;    // ck now holds the running sums
+    }
+    if (tid == 0) pick = 0x7fffffff;
+    __syncthreads();
+    // keep i while the mass before it is at most top_p; draw the first kept i whose sum exceeds u * kept mass
+    int kept = 0;
+    for (int i = tid; i < n; i += 256) {
+        float before = i == 0 ? 0.f : ck[i - 1];
+        if (before <= top_p) kept = max(kept, i + 1);
+    }
+    for (int k = 16; k > 0; k >>= 1) kept = max(kept, __shfl_xor_sync(0xffffffffu, kept, k));
+    if ((tid & 31) == 0) red[tid >> 5] = __int_as_float(kept);
+    __syncthreads();
+    int K = 0;
+    for (int w = 0; w < 8; w++) K = max(K, __float_as_int(red[w]));
+    float target = gf[r] * ck[K - 1];
+    for (int i = tid; i < K; i += 256)
+        if (ck[i] > target) atomicMin(&pick, i);
+    __syncthreads();
+    if (tid == 0) out[r] = ci[pick == 0x7fffffff ? K - 1 : pick];
+}
 '''
 
 
@@ -1424,7 +2064,8 @@ extern "C" __global__ void embed_tc(const wt* emb, const i64* gi, float* x, wt* 
 // rescaled to the common maximum and added up, in warp order, into o[r * HD + d] - the next
 // projection's input. SELF: the slots past pos0 are the round's own rows, seen through the
 // ancestor bit masks; the committed ones carry the padding mask.
-#define NPW (ASPLIT * ANW)
+#define NTW (ASPLIT * ANW)
+#define NPW ASPLIT
 template <bool SELF>
 __device__ __forceinline__ void attn_part(const float* __restrict__ q, const wt* __restrict__ Kg, const wt* __restrict__ Vg,
                                           const i64* __restrict__ gi, const float* __restrict__ pad, int len, int unit,
@@ -1460,7 +2101,7 @@ __device__ __forceinline__ void attn_part(const float* __restrict__ q, const wt*
     #pragma unroll
     for (int j = 0; j < 8; j++) { O[j][0] = 0.f; O[j][1] = 0.f; O[j][2] = 0.f; O[j][3] = 0.f; }
     int ntiles = (len + 7) / 8;
-    int t0 = wi * ntiles / NPW, t1 = (wi + 1) * ntiles / NPW;
+    int t0 = wi * ntiles / NTW, t1 = (wi + 1) * ntiles / NTW;
     // Tile = 8 slots. Keys: this thread reads slot base+g, dims t*16..+15 (B of scores = K^T).
     // Values: slots base+2t and base+2t+1, dims g*8..g*8+7 (B of the output = V); output
     // column n of value tile j is dimension n*8 + j.
@@ -1539,20 +2180,51 @@ __device__ __forceinline__ void attn_part(const float* __restrict__ q, const wt*
     l8 += __shfl_xor_sync(0xffffffffu, l8, 1);
     l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
     l8 += __shfl_xor_sync(0xffffffffu, l8, 2);
-    size_t share = (size_t) unit * NPW + wi;
+    __shared__ float sm[ANW][16];
+    __shared__ float sl[ANW][16];
+    __shared__ float sf[ANW][16];
+    __shared__ float sO[ANW][16][D];
     if (t == 0) {
-        pm[share * 16 + g] = m0; pl[share * 16 + g] = l0;
-        pm[share * 16 + g + 8] = m8; pl[share * 16 + g + 8] = l8;
+        sm[warp][g] = m0; sl[warp][g] = l0;
+        sm[warp][g + 8] = m8; sl[warp][g + 8] = l8;
     }
-    float* o0 = pO + (share * 16 + g) * D;
-    float* o8 = pO + (share * 16 + g + 8) * D;
     #pragma unroll
     for (int i = 0; i < 2; i++) {
         int d = (2 * t + i) * 8;
         F4 a = {O[0][i], O[1][i], O[2][i], O[3][i]}, b = {O[4][i], O[5][i], O[6][i], O[7][i]};
         F4 c = {O[0][2 + i], O[1][2 + i], O[2][2 + i], O[3][2 + i]}, e = {O[4][2 + i], O[5][2 + i], O[6][2 + i], O[7][2 + i]};
-        *(F4*) (o0 + d) = a; *(F4*) (o0 + d + 4) = b;
-        *(F4*) (o8 + d) = c; *(F4*) (o8 + d + 4) = e;
+        *(F4*) (&sO[warp][g][d]) = a; *(F4*) (&sO[warp][g][d + 4]) = b;
+        *(F4*) (&sO[warp][g + 8][d]) = c; *(F4*) (&sO[warp][g + 8][d + 4]) = e;
+    }
+    __syncthreads();
+    size_t share = (size_t) unit * ASPLIT + blockIdx.y;
+    if (threadIdx.x < 16) {
+        int r = threadIdx.x;
+        float M = -INF;
+        #pragma unroll
+        for (int w = 0; w < ANW; w++) M = fmaxf(M, sm[w][r]);
+        float L = 0.f;
+        #pragma unroll
+        for (int w = 0; w < ANW; w++) {
+            float f = sm[w][r] == -INF ? 0.f : __expf(sm[w][r] - M);
+            sf[w][r] = f;
+            L += f * sl[w][r];
+        }
+        pm[share * 16 + r] = M;
+        pl[share * 16 + r] = L;
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < 16 * (D / 4); idx += ANW * 32) {
+        int r = idx / (D / 4);
+        int d4 = (idx % (D / 4)) * 4;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        #pragma unroll
+        for (int w = 0; w < ANW; w++) {
+            float f = sf[w][r];
+            F4 v = *(const F4*) (&sO[w][r][d4]);
+            a0 += f * v.a; a1 += f * v.b; a2 += f * v.c; a3 += f * v.d;
+        }
+        *(F4*) (pO + (share * 16 + r) * D + d4) = F4{a0, a1, a2, a3};
     }
 }
 
@@ -1692,197 +2364,6 @@ extern "C" __global__ void scale_rows_w(const float* x, wt* h, float eps) {
     }
 }
 
-// The whole sampling step of a row, one block (256 threads) per row: the logits processors (as
-// process_rows), softmax, the top-p cut and the inverse-CDF draw with the row's uniform, as
-// compiled_decode._sample does it. Only tokens with a probability of at least CAND_P can be in the
-// nucleus when the rest is lighter than 1 - top_p, so just those are sorted; when that does not
-// hold, or there are more than CAND of them, the token is -1 and the host draws exactly.
-#define SPT ((VOC + 255) / 256)
-#define CAND 1024
-#define CAND_P 1e-5f
-__device__ __forceinline__ float block_max(float v, float* red) {
-    for (int k = 16; k > 0; k >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, k));
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-    __syncthreads();
-    v = red[0];
-    for (int w = 1; w < 8; w++) v = fmaxf(v, red[w]);
-    return v;
-}
-__device__ __forceinline__ float block_sum(float v, float* red) {
-    for (int k = 16; k > 0; k >>= 1) v += __shfl_xor_sync(0xffffffffu, v, k);
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-    __syncthreads();
-    v = 0.f;
-    for (int w = 0; w < 8; w++) v += red[w];
-    return v;
-}
-extern "C" __global__ void __launch_bounds__(256)
-sample_rows(const float* logits, float* scores, i64* out, const i64* gi, const float* gf, const float* bias,
-            int ts_lo, float temperature, int lb_start, int lb_end, int ts_end, int eos, float top_p, int do_sample) {
-    int r = blockIdx.x, tid = threadIdx.x;
-    __shared__ float red[8];
-    __shared__ float ck[CAND];
-    __shared__ int ci[CAND];
-    __shared__ int ncand, pick;
-    i64 last = gi[O_TS + r];
-    bool active = gi[O_ACT + r] != 0;
-    const float* lc = logits + (size_t) r * VPAD;
-    float v[SPT];
-    float m = -INF;
-    for (int j = 0; j < SPT; j++) {
-        int id = tid + 256 * j;
-        float x = -INF;
-        if (id < VOC) {
-            x = lc[id];
-#if NB > 1
-            float xn = lc[(size_t) R * VPAD + id];
-            x = xn + (x - xn) * gf[O_SCALE];
-#endif
-            if (id >= ts_lo && id < last && active) x = -INF;
-            if (bias) x += bias[id];
-            x = x / temperature;
-            if (id >= lb_start && id < ts_end) m = fmaxf(m, x);
-        }
-        v[j] = x;
-    }
-    if (lb_end > lb_start) {     // LookbackBiasLogitsWarper: needs the log-sum-exp of the time tokens
-        m = block_max(m, red);
-        float st = 0.f, sa = 0.f;
-        for (int j = 0; j < SPT; j++) {
-            int id = tid + 256 * j;
-            if (id >= lb_start && id < ts_end && v[j] > -INF) {
-                float e = expf(v[j] - m);
-                st += e;
-                if (id >= lb_end) sa += e;
-            }
-        }
-        st = block_sum(st, red);
-        sa = block_sum(sa, red);
-        bool has = sa > 0.f;
-        float time_mass = st > 0.f ? m + logf(st) : -INF;
-        float shift = has ? logf(st) - logf(sa) : 0.f;
-        for (int j = 0; j < SPT; j++) {
-            int id = tid + 256 * j;
-            if (id >= lb_start && id < lb_end) v[j] = -INF;
-            else if (id >= lb_end && id < ts_end) v[j] += shift;
-            else if (id == eos && !has) {
-                float a = fmaxf(v[j], time_mass), b = fminf(v[j], time_mass);
-                v[j] = a == -INF ? -INF : a + log1pf(expf(b - a));
-            }
-        }
-    }
-    float* so = scores + (size_t) r * VOC;
-    float mx = -INF;
-    int amax = 0x7fffffff;
-    for (int j = 0; j < SPT; j++) {
-        int id = tid + 256 * j;
-        if (id < VOC) {
-            so[id] = v[j];
-            if (v[j] > mx) { mx = v[j]; amax = id; }
-        }
-    }
-    float M = block_max(mx, red);
-    if (!do_sample) {      // greedy: the first index of the maximum
-        int cand = mx == M ? amax : 0x7fffffff;
-        for (int k = 16; k > 0; k >>= 1) cand = min(cand, __shfl_xor_sync(0xffffffffu, cand, k));
-        __syncthreads();
-        if ((tid & 31) == 0) red[tid >> 5] = __int_as_float(cand);
-        __syncthreads();
-        if (tid == 0) {
-            int best = __float_as_int(red[0]);
-            for (int w = 1; w < 8; w++) best = min(best, __float_as_int(red[w]));
-            out[r] = best;
-        }
-        return;
-    }
-    float z = 0.f;
-    for (int j = 0; j < SPT; j++) {
-        v[j] = expf(v[j] - M);          // -inf -> 0
-        z += v[j];
-    }
-    z = block_sum(z, red);
-    float inv = 1.f / z;
-    if (tid == 0) ncand = 0;
-    __syncthreads();
-    float cmass = 0.f;
-    for (int j = 0; j < SPT; j++) {
-        int id = tid + 256 * j;
-        float p = v[j] * inv;
-        if (id < VOC && p >= CAND_P) {
-            int at = atomicAdd(&ncand, 1);
-            if (at < CAND) { ck[at] = p; ci[at] = id; }
-            cmass += p;
-        }
-    }
-    cmass = block_sum(cmass, red);
-    int n = ncand;
-    if (n > CAND || cmass <= top_p) {
-        if (tid == 0) out[r] = -1;
-        return;
-    }
-    int n2 = 1;
-    while (n2 < n) n2 <<= 1;
-    for (int i = n + tid; i < n2; i += 256) { ck[i] = -1.f; ci[i] = 0x7fffffff; }
-    __syncthreads();
-    // bitonic sort: probability descending, token id ascending among equals
-    for (int size = 2; size <= n2; size <<= 1)
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            for (int i = tid; i < n2 / 2; i += 256) {
-                int lo = 2 * i - (i & (stride - 1)), hi = lo + stride;
-                bool desc = (lo & size) == 0;
-                float a = ck[lo], b = ck[hi];
-                int ia = ci[lo], ib = ci[hi];
-                bool a_first = a > b || (a == b && ia < ib);
-                if (a_first != desc) { ck[lo] = b; ck[hi] = a; ci[lo] = ib; ci[hi] = ia; }
-            }
-            __syncthreads();
-        }
-    // inclusive prefix sums of the sorted probabilities, in place (4 per thread, then across threads)
-    float loc[4];
-    float run = 0.f;
-    for (int k = 0; k < 4; k++) {
-        int i = tid * 4 + k;
-        float p = i < n ? ck[i] : 0.f;
-        run += p;
-        loc[k] = run;
-    }
-    float incl = run;
-    for (int k = 1; k < 32; k <<= 1) {
-        float y = __shfl_up_sync(0xffffffffu, incl, k);
-        if ((tid & 31) >= k) incl += y;
-    }
-    __syncthreads();
-    if ((tid & 31) == 31) red[tid >> 5] = incl;
-    __syncthreads();
-    float before_warp = 0.f;
-    for (int w = 0; w < (tid >> 5); w++) before_warp += red[w];
-    float base = before_warp + incl - run;
-    __syncthreads();
-    for (int k = 0; k < 4; k++) {
-        int i = tid * 4 + k;
-        if (i < CAND) ck[i] = i < n ? base + loc[k] : 1e30f;    // ck now holds the running sums
-    }
-    if (tid == 0) pick = 0x7fffffff;
-    __syncthreads();
-    // keep i while the mass before it is at most top_p; draw the first kept i whose sum exceeds u * kept mass
-    int kept = 0;
-    for (int i = tid; i < n; i += 256) {
-        float before = i == 0 ? 0.f : ck[i - 1];
-        if (before <= top_p) kept = max(kept, i + 1);
-    }
-    for (int k = 16; k > 0; k >>= 1) kept = max(kept, __shfl_xor_sync(0xffffffffu, kept, k));
-    if ((tid & 31) == 0) red[tid >> 5] = __int_as_float(kept);
-    __syncthreads();
-    int K = 0;
-    for (int w = 0; w < 8; w++) K = max(K, __float_as_int(red[w]));
-    float target = gf[r] * ck[K - 1];
-    for (int i = tid; i < K; i += 256)
-        if (ck[i] > target) atomicMin(&pick, i);
-    __syncthreads();
-    if (tid == 0) out[r] = ci[pick == 0x7fffffff ? K - 1 : pick];
-}
 '''
 
 
@@ -1984,7 +2465,7 @@ class TreeDecoder:
             self.q2tc = torch.zeros((w.H, 32, w.D), dtype=torch.float32, device=dev)      # cross-attention queries
             units = 2 * B * w.H + 2 * w.H        # self-attention (group, row tile), then cross-attention (head, row tile)
             self.sh = _tc_shape(dev)
-            npw = self.sh["ASPLIT"] * self.sh["ANW"]
+            npw = self.sh["ASPLIT"]
             self.att_m = torch.zeros(units * npw * 16, dtype=torch.float32, device=dev)
             self.att_l = torch.zeros_like(self.att_m)
             self.att_o = torch.zeros(units * npw * 16 * w.D, dtype=torch.float32, device=dev)
@@ -2000,6 +2481,9 @@ class TreeDecoder:
             self.mixed, self.mix_w, self.mix_c, self.cdtype = False, False, False, w.dtype
             self.row_sizes, self.max_rows, self.floor, self.branch = _TREE_PLAIN
             self.K, self.V = self.K.to(w.dtype), self.V.to(w.dtype)
+        self.use_soft_pf = (self.use_soft and not w.half and not _tc_capable(dev) and w.d % 128 == 0
+                            and w.fc_dim % 128 == 0 and HD_ == w.d and w.D == 64 and _env("TREE_SOFT_PF", "1") != "0")
+        self._pf_mod = None
         if self.use_soft:
             self.tiles = _soft_tiles(w, self.mix_w)
             f32 = dict(dtype=torch.float32, device=dev)
@@ -2149,6 +2633,75 @@ class TreeDecoder:
         gemm(w.proj_wp, hl, logits)
         return logits[:, :w.vocab]
 
+    def _pf_module(self):
+        if self._pf_mod is None:
+            from . import cukern
+            w = self.w
+            defines = dict(H=w.H, D=w.D, NL=w.n, TC=self.cap, DM=w.d)
+            if self.mix_c:
+                defines["C16"] = 1
+            self._pf_mod = cukern.Module(_PF_SOFT_KERNELS + _SGEMM_128_SRC, defines)
+        return self._pf_mod
+
+    def _prefill_math_soft(self, ids, valid, enc, last=None):
+        """Exact-fp32 prompt pass for non-TC CUDA GPUs: torch.addmm for the wide ckv projection,
+        sgemm_128x128 with fused bias / residual / GELU for the layer projections, and fused
+        norm / RoPE / head-transpose kernels."""
+        w = self.w
+        B, P = ids.shape
+        n, H, D, d, FC = w.n, w.H, w.D, w.d, w.fc_dim
+        HD, rows, S = H * D, B * P, enc.shape[0]
+        dev, f32 = w.device, torch.float32
+        k = self._pf_module().kernel
+        ckv = torch.addmm(w.ckv_b, enc, w.ckv_w)
+        ck32 = torch.empty((n, H, S, D), dtype=f32, device=dev) if self.mix_c else None
+        cv32 = torch.empty((n, H, S, D), dtype=f32, device=dev) if self.mix_c else None
+        k("pf_ckv_split")((S, n * H), (D,), ckv, self.cK, self.cV, ck32, cv32, S)
+        ck, cv = (ck32, cv32) if self.mix_c else (self.cK, self.cV)
+
+        x = w.embed[ids].reshape(rows, d).contiguous()
+        xh = torch.empty((rows, d), dtype=f32, device=dev)
+        qkv = torch.empty((rows, 3 * HD), dtype=f32, device=dev)
+        q = torch.empty((B, H, P, D), dtype=f32, device=dev)
+        kf = torch.empty((B, H, P, D), dtype=f32, device=dev) if self.mix_c else None
+        vf = torch.empty((B, H, P, D), dtype=f32, device=dev) if self.mix_c else None
+        y = torch.empty((rows, HD), dtype=f32, device=dev)
+        f = torch.empty((rows, FC), dtype=f32, device=dev)
+        mask = None
+        if valid is not None:
+            causal = torch.ones((P, P), dtype=torch.bool, device=dev).tril_()
+            eye = torch.eye(P, dtype=torch.bool, device=dev)
+            mask = (causal[None] & (valid[:, None, :] | eye[None]))[:, None]
+        nblk = -(-rows // 8)
+        gm = -(-rows // 128)
+        for i, L in enumerate(w.layers):
+            k("pf_norm_f32")((nblk,), (256,), x, xh, rows, w.eps)
+            k("sgemm_128x128")((gm, 3 * HD // 128), (256,), xh, L.qkv_w, L.qkv_b, qkv, rows, 3 * HD, d, 0)
+            k("pf_rope_soft")((-(-(H * D // 2) // 128), rows), (128,), qkv, self.cos32, self.sin32, q, kf, vf,
+                              self.K, self.V, i, P)
+            o = self._attend(q, kf if self.mix_c else self.K[:, i, :, :P],
+                             vf if self.mix_c else self.V[:, i, :, :P], mask, causal=mask is None)
+            oa = o.transpose(1, 2).reshape(rows, HD).contiguous()
+            k("sgemm_128x128")((gm, d // 128), (256,), oa, L.sa_o_w, L.sa_o_b, x, rows, d, HD, 1)
+
+            k("pf_norm_f32")((nblk,), (256,), x, xh, rows, w.eps)
+            k("sgemm_128x128")((gm, HD // 128), (256,), xh, L.ca_q_w, L.ca_q_b, y, rows, HD, d, 0)
+            k("pf_heads_f32")((-(-HD // 256), rows), (256,), y, q, P)
+            o = self._attend(q, ck[i].expand(B, -1, -1, -1), cv[i].expand(B, -1, -1, -1))
+            oa = o.transpose(1, 2).reshape(rows, HD).contiguous()
+            k("sgemm_128x128")((gm, d // 128), (256,), oa, L.ca_o_w, L.ca_o_b, x, rows, d, HD, 1)
+
+            k("pf_norm_f32")((nblk,), (256,), x, xh, rows, w.eps)
+            k("sgemm_128x128")((gm, FC // 128), (256,), xh, L.fc1_w, L.fc1_b, f, rows, FC, d, 2)
+            k("sgemm_128x128")((gm, d // 128), (256,), f, L.fc2_w, L.fc2_b, x, rows, d, FC, 1)
+        idx = torch.arange(B, device=dev) * P + ((P - 1) if last is None else last)
+        xl = x.index_select(0, idx).contiguous()
+        hl = torch.empty((B, d), dtype=f32, device=dev)
+        k("pf_norm_f32")((1,), (256,), xl, hl, B, w.eps)
+        logits = torch.empty((B, w.vocab_pad), dtype=f32, device=dev)
+        self.gemm(w.proj_wp, hl, logits)
+        return logits[:, :w.vocab]
+
     def _start_window(self, P: int):
         self.pos = P
         # Nothing to commit before the first round.
@@ -2162,7 +2715,7 @@ class TreeDecoder:
         self._set_window(enc.shape[0])
         if valid is not None and bool(valid.all()):
             valid = None
-        math = self._prefill_math_tc if self.use_tc else self._prefill_math
+        math = self._prefill_math_tc if self.use_tc else self._prefill_math_soft if self.use_soft_pf else self._prefill_math
         logits = math(ids, valid, enc.to(self.w.dtype))
         self.pad_mask.zero_()
         if valid is not None:
@@ -2179,7 +2732,7 @@ class TreeDecoder:
             kern("pull_prompt")((-(-n_ids // 256),), (256,), self.h_ids, self.g_ids, self.h_valid, self.g_valid, n_ids)
             kern("pull_args")((1,), (256,), self.hi, self.gi, self.hi.numel(), self.hf, self.gf, self.hf.numel())
         valid = self.g_valid[:, :P] if masked else None
-        math = self._prefill_math_tc if self.use_tc else self._prefill_math
+        math = self._prefill_math_tc if self.use_tc else self._prefill_math_soft if self.use_soft_pf else self._prefill_math
         logits = math(self.g_ids[:, :P], valid, self.g_enc, self.gi[self.o_last:self.o_last + 1])
         self.pad_mask.copy_(torch.where(self.g_valid, self.zero, self.neg_inf))
         if self.B > 1:
@@ -2221,6 +2774,8 @@ class TreeDecoder:
                     self._bias_vector(spec)
                 if self.use_kernels:
                     self._module(self.row_sizes[0])
+                if self.use_soft_pf:
+                    self._pf_module()
                 self.gi.copy_(self.hi)
                 self.g_ids.copy_(self.h_ids)
                 self.g_valid.copy_(self.h_valid)
@@ -2413,7 +2968,7 @@ class TreeDecoder:
                 raise RuntimeError("the round kernels are written for a head size of 64")
             defines = dict(R=R, NB=self.B, H=w.H, D=w.D, NL=w.n, TC=self.cap, SE=self.cK.shape[2], DM=w.d, FC=w.fc_dim,
                            O_TOK=self.o_tok, O_DEP=self.o_dep, O_ANC=self.o_anc, O_SRC=self.o_src,
-                           O_TS=self.o_ts, O_ACT=self.o_act, O_SCALE=self.o_scale)
+                           O_TS=self.o_ts, O_ACT=self.o_act, O_SCALE=self.o_scale, VPAD=w.vocab_pad, VOC=w.vocab)
             if w.half:
                 defines["W16"] = 1
             if self.mix_c:
@@ -2422,7 +2977,7 @@ class TreeDecoder:
                 defines["SW16"] = 1
             src = _KERNELS
             if self.use_tc:
-                defines.update(self.sh, VPAD=w.vocab_pad, VOC=w.vocab)
+                defines.update(self.sh)
                 src = _KERNELS + _TC_KERNELS
             m = self._modules[R] = cukern.Module(src, defines)
         return m
@@ -2466,13 +3021,28 @@ class TreeDecoder:
             k("add_bias")(per_row(d), (256,), y, L.fc2_b, x)
         k("scale_rows")((N,), (256,), x, h, w.eps)
         gemm(w.proj_wp, h, self.logits[:N])
+        return self._draw_rows(spec, k, N, R)
+
+    def _draw_rows(self, spec, k, N: int, R: int):
+        """The logits processors and the draw for the rows whose logits a round of our own kernels
+        has just written. With half-precision storage that is one kernel (sample_rows, as on the
+        tensor-core rounds); the exact rounds keep the draw of _pick."""
+        w, gi = self.w, self.gi
+        lb = spec.lookback or (0, 0, 0, 0)
+        bias = self._bias_vector(spec) if spec.timeshift_bias != 0 else None
+        if self.mixed or w.half:
+            if spec.top_k > 0 or (spec.do_sample and not 0 < spec.top_p < 1.0):     # what sample_rows does not cover
+                return self._sample_rows(spec, self.logits[:N, :w.vocab], R)
+            k("sample_rows")((R,), (256,), self.logits, self.out_s, self.out, gi, self.gf, bias,
+                             spec.ts_lo, float(spec.temperature), lb[0], lb[1], lb[2], lb[3],
+                             float(spec.top_p if 0 < spec.top_p < 1.0 else 1.0), int(spec.do_sample))
+            return None
         if w.vocab > 4096:          # the processing kernel covers 16 tokens per thread
             return self._sample_rows(spec, self.logits[:N, :w.vocab], R)
-        lb = spec.lookback or (0, 0, 0, 0)
-        k("process_rows")((R,), (256,), self.logits, self.out_s, gi, self.gf,
-                          self._bias_vector(spec) if spec.timeshift_bias != 0 else None,
+        k("process_rows")((R,), (256,), self.logits, self.out_s, gi, self.gf, bias,
                           w.vocab, w.vocab_pad, spec.ts_lo, float(spec.temperature), lb[0], lb[1], lb[2], lb[3])
         self.out[:R].copy_(self._pick(spec, self.out_s[:R], self.gf[0:R]))
+        return None
 
     def _round_soft(self, spec, R: int, T: int = 0):
         """The round of _round_kernels with the projections as kernels of our own (gemm_s) instead
@@ -2501,16 +3071,24 @@ class TreeDecoder:
             proj("gemm_sa", ht, T(L, "qkv"), self.pq, 3 * HD, d)
             k("rope_store_p")(per_row(HD), (256,), self.pq, ka, L.qkv_b, self.cos32, self.sin32, gi, self.qT, self.K, self.V, i)
             k("self_scores")((ceil(self.cap, 32), G), (128,), self.qT, self.K, gi, self.pad_mask, self.Ss, i)
-            k("self_attend")((self.cap // 64, G), (64,), self.Ss, self.V, gi, self.part_s, self.stat_s, i)
-            k("self_attend_sum_t")((1, G * R), (D,), self.part_s, self.stat_s, gi, ot)
+            if R <= 8:
+                k("self_attend_v5")((self.cap // 64, G), (32,), self.Ss, self.V, gi, self.part_s, self.stat_s, i)
+                k("self_attend_sum_t_v5")((H, 2), (32 * N,), self.part_s, self.stat_s, gi, ot)
+            else:
+                k("self_attend")((self.cap // 64, G), (64,), self.Ss, self.V, gi, self.part_s, self.stat_s, i)
+                k("self_attend_sum_t")((1, G * R), (D,), self.part_s, self.stat_s, gi, ot)
             proj("gemm_sa", ot, T(L, "sa_o"), py, d, HD)
             k("add_scale_t")((N,), (256,), py, ka, L.sa_o_b, x, ht, w.eps)
 
             proj("gemm_sa", ht, T(L, "ca_q"), py, HD, d)
             k("tcast_bias_p")(per_row(HD), (256,), py, ka, L.ca_q_b, self.q2T)
             k("cross_scores")((S // 32, H), (128,), self.q2T, self.cK, self.Sc, i)
-            k("cross_attend")((S // 64, H), (64,), self.Sc, self.cV, gi, self.part_c, self.stat_c, i)
-            k("cross_attend_sum_t")((1, H * N), (D,), self.part_c, self.stat_c, gi, ot)
+            if N <= 8:
+                k("cross_attend_v5")((S // 64, H), (32,), self.Sc, self.cV, gi, self.part_c, self.stat_c, i)
+                k("cross_attend_sum_t_v5")((H, 2), (32 * N,), self.part_c, self.stat_c, gi, ot)
+            else:
+                k("cross_attend")((S // 64, H), (64,), self.Sc, self.cV, gi, self.part_c, self.stat_c, i)
+                k("cross_attend_sum_t")((1, H * N), (D,), self.part_c, self.stat_c, gi, ot)
             proj("gemm_sa", ot, T(L, "ca_o"), py, d, HD)
             k("add_scale_t")((N,), (256,), py, ka, L.ca_o_b, x, ht, w.eps)
 
@@ -2520,13 +3098,7 @@ class TreeDecoder:
             k("add_scale_t")((N,), (256,), py, kb, L.fc2_b, x, ht, w.eps)      # the norm of the next layer, or the final one
         proj("gemm_sa", ht, T(w, "proj"), self.pl, w.vocab_pad, d)
         k("sum_parts")(per_row(w.vocab_pad), (256,), self.pl, ka, self.logits, w.vocab_pad)
-        if w.vocab > 4096:          # the processing kernel covers 16 tokens per thread
-            return self._sample_rows(spec, self.logits[:N, :w.vocab], R)
-        lb = spec.lookback or (0, 0, 0, 0)
-        k("process_rows")((R,), (256,), self.logits, self.out_s, gi, self.gf,
-                          self._bias_vector(spec) if spec.timeshift_bias != 0 else None,
-                          w.vocab, w.vocab_pad, spec.ts_lo, float(spec.temperature), lb[0], lb[1], lb[2], lb[3])
-        self.out[:R].copy_(self._pick(spec, self.out_s[:R], self.gf[0:R]))
+        return self._draw_rows(spec, k, N, R)
 
     def _round_tc(self, spec, R: int, T: int = 0):
         """The same round on the tensor cores (fp16 storage; see _TC_KERNELS)."""
@@ -2646,7 +3218,7 @@ class TreeDecoder:
             g = self._guessers[context_type] = make_speculator(
                 _token_kinds(tokenizer), tokenizer.event_start[EventType.TIME_SHIFT],
                 tokenizer.event_end[EventType.TIME_SHIFT], floor=self.floor, branch=self.branch,
-                row_sizes=self.row_sizes)
+                row_sizes=self.row_sizes, extra_ranges=_spec_ranges(tokenizer))
         return g
 
 
@@ -2941,6 +3513,7 @@ def _generate_tree(model, tokenizer, model_kwargs, generate_kwargs):
             return result, gen_stats
         max_rows = dec.max_rows if req.speculate else 1
         done = False
+        samples = path = None
         while not done:
             tokens.append(cur)
             mono.update(cur)
@@ -2950,7 +3523,7 @@ def _generate_tree(model, tokenizer, model_kwargs, generate_kwargs):
                 break
             t0 = time.perf_counter()
             room = min(max_rows, dec.cap - dec.pos)
-            toks, parent, depth = guesser.plan(room, min(budget - 1, _MAX_CHAIN - 1))
+            toks, parent, depth = guesser.plan(room, min(budget - 1, _MAX_CHAIN - 1), samples, path)
             toks[0] = cur
             _pad_rows(toks, parent, depth, room, req.pad_token_id, dec.row_sizes)
             R, base = len(toks), len(tokens)
@@ -2968,7 +3541,7 @@ def _generate_tree(model, tokenizer, model_kwargs, generate_kwargs):
             while True:
                 sample = samples[node]
                 if sample < 0:
-                    sample = dec.exact_draw(spec, dec.out_s[node], rand[base + depth[node]])
+                    sample = samples[node] = dec.exact_draw(spec, dec.out_s[node], rand[base + depth[node]])
                     stats["redraws"] += 1
                 child = children.get((node, sample))
                 if child is None:
@@ -2983,7 +3556,8 @@ def _generate_tree(model, tokenizer, model_kwargs, generate_kwargs):
                 path.append(child)
             if _trace is not None:
                 _trace.append(dict(base=base, pos0=dec.pos, R=R, toks=list(toks), parent=list(parent), depth=list(depth),
-                                   samples=list(samples), path=list(path), scores=dec.out_s[:R].cpu()))
+                                   samples=list(samples), path=list(path), scores=dec.out_s[:R].cpu(),
+                                   uniforms=[rand[base + d] for d in depth]))
             if done:
                 break
             _confirm(dec, path)

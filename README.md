@@ -1,11 +1,11 @@
 # Mapperatorinator, fast inference fork
 
-A fork of [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) that generates a map for a 60s song in 1-3s on an RTX 2060 Super (15x-25x faster than upstream) and in 4-7s on an M3 Max (50x). Same model, same weights, same sampling rules.
+A fork of [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) that generates a map for a 60s song in 1.2-2.5s on an RTX 2060 Super (20x-28x faster than upstream) and in 4-7s on an M3 Max (50x). Same model, same weights, same sampling rules.
 
 What is different here:
 
 - On Apple silicon the audio encoder and the decode loop run on a new [MLX](https://github.com/ml-explore/mlx) backend with custom Metal kernels. A map for a 60s song generates in 4-7s on an M3 Max (50x).
-- On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60s song generates in 1.3 to 3.3s on an RTX 2060 Super (15x-25x) and in 0.4-1s on an RTX 5090 (16x-21x). Cards without tensor cores are covered too: a GTX 1660 Ti takes 4-8s (7x).
+- On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60s song generates in 1.2 to 2.5s on an RTX 2060 Super (20x-28x) and in 0.35-0.8s on an RTX 5090 (19x-23x). Cards without tensor cores are covered too: a GTX 1660 Ti takes 4-6s (8x).
 - Both backends decode several tokens per step by guessing ahead and keeping only the guesses the model confirms. With the same random numbers they emit the same tokens as the stock PyTorch loop. The half precision default on RTX and GTX 16 cards is the one exception, see [Correctness](#correctness).
 - Three small tools: `quick.py` keeps the models loaded between maps, `mapset.py` generates several difficulties in one run, `known.py` tells you if the model knows a mapper or a beatmap.
 
@@ -151,32 +151,32 @@ Generation time is measured with the models already loaded. It covers everything
 | ------------------------ | -------- | ----- | ------- |
 | M3 Max, standard         | 386 s    | 7.0 s | 55x     |
 | M3 Max, taiko            | 189 s    | 3.9 s | 49x     |
-| RTX 2060 Super, standard | 49 s     | 3.3 s | 15x     |
-| RTX 2060 Super, taiko    | 33 s     | 1.3 s | 25x     |
+| RTX 2060 Super, standard | 49 s     | 2.5 s | 20x     |
+| RTX 2060 Super, taiko    | 33 s     | 1.2 s | 28x     |
 
 On the Mac the upstream path is the stock PyTorch loop on MPS. Its time depends a lot on the seed: the two standard seeds took 227 s and 546 s for maps of almost the same size, which makes the speedup 34x for one and 74x for the other. On the PC the upstream path is its CUDA graph loop in fp32, because the 2060 Super has no native bf16.
 
 | RTX 2060 Super | PyTorch loop | Upstream default | Fork (fp32)  | Fork (fp16) |
 | -------------- | ------------ | ---------------- | ------------ | ----------- |
-| Standard       | 89 s (0.6x)  | 49 s             | 8.5 s (5.7x) | 3.3 s (15x) |
-| Taiko          | 61 s (0.5x)  | 33 s             | 3.5 s (9.6x) | 1.3 s (25x) |
+| Standard       | 89 s (0.6x)  | 49 s             | 7.4 s (6.6x) | 2.5 s (20x) |
+| Taiko          | 61 s (0.5x)  | 33 s             | 3.2 s (10x)  | 1.2 s (28x) |
 
 The sampled maps differ between the columns, because each path draws its random numbers differently. Averaged over the seeds the maps are of comparable size on both sides.
 
-Five more cards were tested on machines rented from vast.ai. The machines of the first three have server CPUs from 2016, and on them the Python code that plans the guesses between decode steps took about as long as the GPU step itself. That is why the planner was rewritten in Rust. The numbers below are with the Rust planner. The GTX 1660 Ti has no tensor cores and gets a mode of its own, described under [NVIDIA: the tree decoder](#nvidia-the-tree-decoder).
+Five more cards were tested on machines rented from vast.ai. The machines of the first three have server CPUs from 2016, and on them the Python code that plans the guesses between decode steps took about as long as the GPU step itself. That is why the planner was rewritten in Rust. The numbers below are with the Rust planner. The RTX 3060 and the RTX 4080 Super were measured before the planner started to use echoes (see [Several tokens per step](#several-tokens-per-step)) and would be somewhat faster now. The GTX 1660 Ti has no tensor cores and gets a mode of its own, described under [NVIDIA: the tree decoder](#nvidia-the-tree-decoder).
 
 |                                  | Upstream | Fork   | Speedup |
 | -------------------------------- | -------- | ------ | ------- |
 | RTX 3060 (laptop chip), standard | 25.1 s   | 3.8 s  | 6.6x    |
 | RTX 3060 (laptop chip), taiko    | 15.0 s   | 1.4 s  | 11x     |
-| RTX 3060 Ti, standard            | 21.9 s   | 2.7 s  | 8.2x    |
-| RTX 3060 Ti, taiko               | 14.7 s   | 1.1 s  | 13x     |
+| RTX 3060 Ti, standard            | 21.9 s   | 2.1 s  | 11x     |
+| RTX 3060 Ti, taiko               | 14.7 s   | 1.05 s | 14x     |
 | RTX 4080 Super, standard         | 18.1 s   | 1.8 s  | 10x     |
 | RTX 4080 Super, taiko            | 12.0 s   | 0.88 s | 14x     |
-| RTX 5090, standard               | 15.3 s   | 0.97 s | 16x     |
-| RTX 5090, taiko                  | 8.1 s    | 0.38 s | 21x     |
-| GTX 1660 Ti, standard            | 51.5 s   | 7.6 s  | 6.8x    |
-| GTX 1660 Ti, taiko               | 29.7 s   | 4.0 s  | 7.5x    |
+| RTX 5090, standard               | 15.3 s   | 0.79 s | 19x     |
+| RTX 5090, taiko                  | 8.1 s    | 0.35 s | 23x     |
+| GTX 1660 Ti, standard            | 51.5 s   | 6.3 s  | 8.2x    |
+| GTX 1660 Ti, taiko               | 29.7 s   | 3.6 s  | 8.2x    |
 
 #### New songs
 
@@ -184,12 +184,12 @@ The first map of a new song also has to run the two audio encoders. Upstream doe
 
 | First map of a new song  | Upstream | Fork   | Speedup |
 | ------------------------ | -------- | ------ | ------- |
-| RTX 2060 Super, standard | 49 s     | 3.9 s  | 13x     |
-| RTX 2060 Super, taiko    | 33 s     | 1.9 s  | 17x     |
-| RTX 5090, standard       | 15.3 s   | 1.05 s | 15x     |
-| RTX 5090, taiko          | 8.1 s    | 0.42 s | 19x     |
-| GTX 1660 Ti, standard    | 51.5 s   | 11.4 s | 4.5x    |
-| GTX 1660 Ti, taiko       | 29.7 s   | 5.9 s  | 5.1x    |
+| RTX 2060 Super, standard | 49 s     | 3.1 s  | 16x     |
+| RTX 2060 Super, taiko    | 33 s     | 1.8 s  | 18x     |
+| RTX 5090, standard       | 15.3 s   | 0.87 s | 18x     |
+| RTX 5090, taiko          | 8.1 s    | 0.39 s | 21x     |
+| GTX 1660 Ti, standard    | 51.5 s   | 9.5 s  | 5.4x    |
+| GTX 1660 Ti, taiko       | 29.7 s   | 5.2 s  | 5.7x    |
 
 On the M3 Max encoding a song takes about 2 s. The GTX 1660 Ti pays the most, because without tensor cores its encoder runs in fp32.
 
@@ -242,15 +242,21 @@ Sampling then walks the tree from the root. The root row holds the real distribu
 
 The output does not change. Every position has its own random number assigned in advance, every distribution that gets used is exactly what the model computes for that prefix, and a guess only counts when the model samples precisely that token. Guessing decides how many tokens a step yields and nothing else. A wrong guess wastes a row of GPU work that would have been idle anyway.
 
-The guesser is simple on purpose. It is two count tables that fill up while the map is being generated. One predicts the kind of the next token from the last few kinds. The other predicts the value from the last few values of the same kind. Time tokens are stored as gaps, so the statistics carry over from one window to the next. Planning a 16 row tree takes about 45 µs of Python.
+The guesser has two sources. The first is statistics. Two count tables fill up while the map is being generated. One predicts the kind of the next token from the last few kinds. The other predicts the value from the last few values of the same kind. Time tokens are stored as gaps, so the statistics carry over from one window to the next. A few more tables know what an osu! map looks like: the beats of the timing pass give the snapping and the likely next times, hitsounds are counted per beat position, and positions that were used recently are offered again.
+
+The second source is the model itself. A step ends at a wrong guess, and the rows below that guess were computed with one wrong token in their prefix. They still saw the real audio, and each of them drew with the random number of its own position. Such a draw is called an echo here. It is very often the token the model emits at that position once the prefix is right, because most tokens do not depend on the one that was wrong. After a wrong position refinement the echo of the following hitsound was right 98% of the time, where the statistics managed 61%. For the next time token it was 84 to 93% against 45%. The next step uses the echoes as its first guesses. The planner counts per token kind how often each sort of echo turned out right and trusts it accordingly. So it learns by itself that the refinement drawn below a wrong position is never right.
+
+Planning a 16 row tree takes about 15 µs in Rust. The Python version of the planner gives the same trees and takes about 150 µs.
 
 |                                                      | Tokens per step |
 | ---------------------------------------------------- | --------------- |
-| Taiko, tree of guesses                               | 5.5             |
-| Standard, tree of guesses                            | 2.7             |
+| Taiko, tree of guesses with echoes                   | 6.7             |
+| Standard, tree of guesses with echoes                | 3.8             |
+| Taiko, tree of guesses from statistics only          | 5.5             |
+| Standard, tree of guesses from statistics only       | 2.7             |
 | Taiko, a single chain of guesses (the first version) | 2.2             |
 
-Standard gains less because the two position tokens of an object are close to unpredictable, so every object costs at least two steps.
+Standard gains less because of the two position tokens of an object. The model draws them from wide distributions (11 and 29 likely tokens on average), and the fine position depends on the exact position of the object before. Of 14 refinements drawn below a wrong refinement of the previous object, none was right. So a standard map needs about one step per position whatever the guesser does. The benchmark maps have about 650 positions (objects and slider anchors) and currently take about 1.9 steps for each.
 
 Classifier-free guidance (`cfg_scale`, descriptors, negative descriptors) is a second stream of rows over the negative prompt inside the same step, so guided generation stays on the fast path. On the Mac guidance adds about 45% to the run time. Before this, a guided standard map on the stock MPS path ran for about 18 minutes and then died out of memory on the 36 GB machine. The same command now finishes in about two minutes.
 
@@ -283,7 +289,7 @@ Upstream already has a CUDA graph loop that replays one captured forward pass pe
 - Sampling is one kernel that does score processing, softmax, the top-p cut and the draw. It takes 15 µs. The same work as separate operations took about 190 µs.
 - The inputs and outputs of a step live in pinned host memory that the kernels read and write directly. With the Windows display driver the usual copy calls around a graph replay cost about 120 µs per step. This way it is about 38 µs.
 
-The first working version of the tree decoder needed 2.2 to 2.6 ms per step. The tensor core version needs about 1.2 ms, and that time is the same for 1 row or 16. Every step therefore carries a full 16 row tree. Per map token the decode is now at about 0.7 ms, down from 7.8 ms with upstream's loop.
+The first working version of the tree decoder needed 2.2 to 2.6 ms per step. The tensor core version needs about 1.2 ms, and that time is the same for 1 row or 16. Every step therefore carries a full 16 row tree. With the planner of today a step yields 3.7 standard tokens on this card and takes 1.14 ms, so the decode is at about 0.3 ms per map token, down from 7.8 ms with upstream's loop.
 
 Half precision is only used where it is harmless. Weights and the cached keys and values are fp16. The residual stream, attention scores, softmax, norms and logits stay in fp32. Queries and attention weights are fp32 numbers split into two fp16 halves, so the tensor core products keep fp32 precision. The sums of squares for RMSNorm are accumulated as fixed-point integers, which makes them independent of the order in which GPU threads finish. A seed therefore reproduces the same map bit for bit.
 
@@ -318,13 +324,18 @@ Speed is worth nothing if the model's output changes, so each stage of the work 
 - On CUDA with `tree_precision=fp32` the tokens are identical on taiko (2,260 tokens) and on guided standard (4,541 tokens). On unguided standard one token out of 2,049 differed, at a position where two candidates had the same probability to within rounding. The test was repeated after the fp32 products moved from cuBLAS to the fork's own kernels: taiko (2,176 tokens) and standard (4,402 tokens) are identical.
 - The CUDA default on RTX cards is fp16, and that mode is not bit-identical to fp32. Over about 2,900 real token positions its sampling distributions differ from fp32 by 0.06% on average (total variation distance), with a worst case of 3.6% at one position. A seed still gives the same map every time, but not the map that fp32 gives for that seed. Use `tree_precision=fp32` if you want the exact mode.
 - The default on the GTX 16 series stores the weights and caches of a decode step in fp16 and computes in fp32. Over about 5,700 token positions its distributions differ from fp32 by 0.03% to 0.1% on average, like the RTX mode. One of those positions was off by 61%. It reacts just as strongly when only the weights or only the caches are rounded, so that is a sensitive spot of the model and not of one code path. On an RTX 5090 the tensor-core mode showed nothing above 2.4% in 3,700 positions of the same audio.
+- The planner that uses echoes was checked the same way on every machine: the Mac (2,175 tokens), the 2060 Super, a 3060 Ti, a 5090 and a GTX 1660 Ti, all identical to the stock loop in fp32. The stock loop has to run with TF32 off for this (`NVIDIA_TF32_OVERRIDE=0`). On the 30 series and newer PyTorch otherwise uses TF32 for part of its arithmetic, and then the reference itself is what drifts (seen on the 3060 Ti: one token differed until TF32 was switched off). On CUDA in fp32 the maps of the benchmark seeds are the same files as before the change. On the Mac one of them changed, the seed with the near-tie from the next point. In fp16 a seed now gives another map than older versions of the fork, for the same reason.
 - A seed gives the same map in a long-lived process as in a fresh one. The Mac backend used to carry its guess statistics from one map to the next. Guesses do not change what the model computes, but the shape of a step nudges the last bits of its sums, and one benchmark seed has a position where that decided a draw. The statistics are now reset for every map, as on CUDA.
 - Guidance with prompts of different lengths is fixed, so it does not match the stock loop there. When the positive and negative prompts differ in length (for example 4 descriptors and 1 negative descriptor), the stock loop pads the shorter one and that prompt then attends to the padding. The new backends drop the padding, which is what the attention mask asks for. With as many negative descriptors as descriptors the prompts have the same length and the outputs match the stock loop.
 
 ### What did not help
 
 - Running the second encoder pass in parallel with the timing pass. The GPU is saturated either way, on both machines.
-- A guesser that knows the beat grid. It did slightly worse than plain statistics, because the model's time tokens carry their own jitter.
+- A guesser that only knows the beat grid. It did slightly worse than plain statistics, because the model's time tokens carry their own jitter. The beat tables that are in the guesser now are mixed with the statistics instead of replacing them, and that gives 2 to 9% fewer steps.
+- Guessing the token at the quantile of a position's random number in the guesser's own estimate, instead of its most likely token. Worse for every token kind. The guesser is unsure about what the audio decides, not about the dice.
+- Offering the eight most likely tokens of a dead row as guesses, on top of its echo. 3% fewer steps for standard and more steps for taiko.
+- Shifting an echoed position by the error of the previous object's position. The coarse cell is then right 60% of the time instead of 35%, but the fine position only 4 to 24%, and that is the one the next step waits for.
+- Rounds of 32 rows with a chain of guesses that is forced deep to collect echoes. A sixth more tokens per step, and a step that costs 13 to 18% more.
 - Wider trees of 24 to 32 rows on the Mac. More tokens per step, but each step cost more than it gained.
 - An fp16 convolution stem in the CUDA encoder. It doubled the encoder's error for a tiny gain.
 - Merging the final attention reduction into the attention kernel, larger blocks in the matrix kernels and finer prompt padding on CUDA. Slower or no change.
@@ -332,6 +343,7 @@ Speed is worth nothing if the model's output changes, so each stage of the work 
 - Folding the attention sums into the attention kernels to save 24 kernel launches per step, tried on the 30 and 40 series. A launch costs about 1 µs there, but the fused version needs one block per head instead of four and came out between 0.5% faster and 13% slower.
 - Tuning the block shapes of the kernels per card. On a 3060, a 3060 Ti and a 4080 Super every shape that was tried landed within about 1% of the default.
 - On the RTX 5090, touching a warp's share of the attention cache up front so that its loads overlap. Slower. A warp there already keeps several loads in flight.
+- On the RTX 5090, launching each kernel of a step before the one before it has finished (programmatic dependent launch). The step time did not move.
 - On the GTX 1660 Ti, the tensor-core kernels. The card executes them, at 5.9 ms per step. Half precision through cuBLAS was worse still.
 
 ### Limits

@@ -24,7 +24,7 @@ import sys
 import numpy as np
 
 _DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "treeplan")
-_ABI = 3
+_ABI = 5
 _lib = None
 _tried = False
 why_missing = None
@@ -73,12 +73,12 @@ def _open(path):
         raise OSError(f"{path} was built from another version of treeplan")
     v, i64, f64 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double
     lib.tp_new.restype = v
-    lib.tp_new.argtypes = [v, ctypes.c_size_t, i64, i64, f64, i64, v, ctypes.c_size_t]
+    lib.tp_new.argtypes = [v, ctypes.c_size_t, i64, i64, f64, i64, v, ctypes.c_size_t, v, ctypes.c_size_t]
     lib.tp_free.argtypes = [v]
     lib.tp_start_window.argtypes = [v, v, ctypes.c_size_t]
     lib.tp_observe.argtypes = [v, i64]
     lib.tp_plan.restype = i64
-    lib.tp_plan.argtypes = [v, i64, i64, v, v, v]
+    lib.tp_plan.argtypes = [v, i64, i64, v, ctypes.c_size_t, v, ctypes.c_size_t, v, v, v]
     lib.tp_session.restype = v
     lib.tp_session.argtypes = [v, v, v, v, v, v, ctypes.c_size_t, v, ctypes.c_size_t, v, ctypes.c_size_t, v, ctypes.c_size_t]
     lib.tp_session_free.argtypes = [v]
@@ -127,7 +127,7 @@ def _arr(values, dtype=np.int64):
 class NativeSpeculator:
     """Same interface and same results as mlx_decode._Speculator."""
 
-    def __init__(self, kind_of, ts_lo, ts_hi, floor, branch, row_sizes):
+    def __init__(self, kind_of, ts_lo, ts_hi, floor, branch, row_sizes, extra_ranges=None):
         self.lib = library()
         if self.lib is None:
             raise RuntimeError(why_missing)
@@ -135,8 +135,9 @@ class NativeSpeculator:
         self.floor, self.branch, self.row_sizes = floor, branch, tuple(row_sizes)
         kinds = _arr(kind_of, np.int32)
         sizes = _arr(self.row_sizes)
+        er = _arr(extra_ranges if extra_ranges is not None else (), np.int64)
         self.handle = self.lib.tp_new(kinds.ctypes.data, len(kinds), ts_lo, ts_hi, float(floor), int(branch),
-                                      sizes.ctypes.data, len(sizes))
+                                      sizes.ctypes.data, len(sizes), er.ctypes.data if len(er) else 0, len(er))
         self._out = np.zeros((3, 64), dtype=np.int64)
 
     def __del__(self):
@@ -152,12 +153,14 @@ class NativeSpeculator:
     def observe(self, tok):
         self.lib.tp_observe(self.handle, int(tok))
 
-    def plan(self, max_rows, max_depth):
+    def plan(self, max_rows, max_depth, samples=None, path=None):
         out = self._out
         if max_rows > out.shape[1]:
             out = self._out = np.zeros((3, max_rows), dtype=np.int64)
-        n = self.lib.tp_plan(self.handle, int(max_rows), int(max_depth), out[0].ctypes.data, out[1].ctypes.data,
-                             out[2].ctypes.data)
+        drawn = _arr(samples if samples is not None and path else ())
+        rows = _arr(path if samples is not None and path else ())
+        n = self.lib.tp_plan(self.handle, int(max_rows), int(max_depth), drawn.ctypes.data, len(drawn),
+                             rows.ctypes.data, len(rows), out[0].ctypes.data, out[1].ctypes.data, out[2].ctypes.data)
         return out[0, :n].tolist(), out[1, :n].tolist(), out[2, :n].tolist()
 
 
