@@ -9,7 +9,9 @@ What is different here:
 - Both backends decode several tokens per step by guessing ahead and keeping only the guesses the model confirms. With the same random numbers they emit the same tokens as the stock PyTorch loop. The half precision default on RTX and GTX 16 cards is the one exception, see [Correctness](#correctness).
 - Three small tools: `quick.py` keeps the models loaded between maps, `mapset.py` generates several difficulties in one run, `known.py` tells you if the model knows a mapper or a beatmap.
 
-The new backends are on by default and the commands are the same as upstream's. [How it got faster](#how-it-got-faster) explains the work and has the measurements.
+The new backends are on by default and the commands are the same as upstream's.
+
+[How it got faster](#how-it-got-faster) explains the work and has the measurements.
 
 ### Use this tool responsibly.
 ### Always disclose the use of AI in your beatmaps.
