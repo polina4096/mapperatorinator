@@ -5,8 +5,8 @@ A fork of [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinat
 What is different here:
 
 - On Apple silicon the audio encoder and the decode loop run on a new [MLX](https://github.com/ml-explore/mlx) backend with custom Metal kernels. A map for a 60s song generates in 4-7s on an M3 Max (50x).
-- On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60s song generates in 1.3 to 3.3s on an RTX 2060 Super (15x-25x) and in 0.9-1.8 s on an RTX 4080 Super (10x-14x).
-- Both backends decode several tokens per step by guessing ahead and keeping only the guesses the model confirms. With the same random numbers they emit the same tokens as the stock PyTorch loop. The half precision default on RTX cards is the one exception, see [Correctness](#correctness).
+- On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60s song generates in 1.3 to 3.3s on an RTX 2060 Super (15x-25x) and in 0.4-1s on an RTX 5090 (16x-21x). Cards without tensor cores are covered too: a GTX 1660 Ti takes 4-8s (7x).
+- Both backends decode several tokens per step by guessing ahead and keeping only the guesses the model confirms. With the same random numbers they emit the same tokens as the stock PyTorch loop. The half precision default on RTX and GTX 16 cards is the one exception, see [Correctness](#correctness).
 - Three small tools: `quick.py` keeps the models loaded between maps, `mapset.py` generates several difficulties in one run, `known.py` tells you if the model knows a mapper or a beatmap.
 
 The new backends are on by default and the commands are the same as upstream's. [How it got faster](#how-it-got-faster) explains the work and has the measurements.
@@ -115,12 +115,12 @@ It reads the tokenizer of the downloaded V32 model, so it needs no GPU and answe
 
 ### Backend switches
 
-| Setting                           | Default | Meaning                                                                                                 |
-| --------------------------------- | ------- | ------------------------------------------------------------------------------------------------------- |
-| `mlx`                             | `true`  | Apple silicon backend. `mlx=false` gives the stock PyTorch path.                                        |
-| `tree_decoder`                    | `true`  | CUDA backend. `tree_decoder=false` gives upstream's CUDA graph loop.                                    |
-| `tree_precision`                  | `auto`  | `fp16` on RTX cards, `fp32` elsewhere. `tree_precision=fp32` is the exact mode and 2 to 3 times slower. |
-| `mlx_speculate`, `tree_speculate` | `true`  | Guess ahead. `false` decodes one token per step.                                                        |
+| Setting                           | Default | Meaning                                                                                                                                                                                    |
+| --------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mlx`                             | `true`  | Apple silicon backend. `mlx=false` gives the stock PyTorch path.                                                                                                                           |
+| `tree_decoder`                    | `true`  | CUDA backend. `tree_decoder=false` gives upstream's CUDA graph loop.                                                                                                                       |
+| `tree_precision`                  | `auto`  | `fp16` on RTX cards and on the GTX 16 series, `fp32` on older cards. `tree_precision=fp32` is the exact mode. It is 2 to 3 times slower on RTX cards and up to 1.5 times slower on GTX 16. |
+| `mlx_speculate`, `tree_speculate` | `true`  | Guess ahead. `false` decodes one token per step.                                                                                                                                           |
 
 Requests that the new backends do not cover fall back to upstream's code on their own. The CUDA backend also falls back, with a message, if its kernels cannot be set up.
 
@@ -145,7 +145,7 @@ Requests that the new backends do not cover fall back to upstream's code on thei
 
 The benchmark is a song of exactly 60 seconds, the V32 model, default sampling settings, standard at 6.8★ and taiko at 5.5★. The test machines are an Apple M3 Max with 36 GB and a PC with an RTX 2060 Super 8 GB and a Ryzen 5 3600 on Windows 11.
 
-Generation time is measured with the models already loaded. It covers everything from the audio file to the finished `.osz`: audio decoding, both encoder passes, the timing pass, the map pass and post-processing. Each number is the mean over the same seeds for both sides.
+Generation time is measured with the models already loaded. It covers everything from the audio file to the finished `.osz`: audio decoding, both encoder passes, the timing pass, the map pass and post-processing. Each number is the mean over the same seeds for both sides. The fork keeps the encoder output of the last song in memory, so its numbers are for the second and later maps of a song. A new song costs a little more, see [New songs](#new-songs).
 
 |                          | Upstream | Fork  | Speedup |
 | ------------------------ | -------- | ----- | ------- |
@@ -156,14 +156,14 @@ Generation time is measured with the models already loaded. It covers everything
 
 On the Mac the upstream path is the stock PyTorch loop on MPS. Its time depends a lot on the seed: the two standard seeds took 227 s and 546 s for maps of almost the same size, which makes the speedup 34x for one and 74x for the other. On the PC the upstream path is its CUDA graph loop in fp32, because the 2060 Super has no native bf16.
 
-| RTX 2060 Super | PyTorch loop | Upstream default | Fork (fp32)   | Fork (fp16) |
-| -------------- | ------------ | ---------------- | ------------- | ----------- |
-| Standard       | 89 s (0.6x)  | 49 s             | 11.7 s (4.2x) | 3.3 s (15x) |
-| Taiko          | 61 s (0.5x)  | 33 s             | 4.6 s (7.1x)  | 1.3 s (25x) |
+| RTX 2060 Super | PyTorch loop | Upstream default | Fork (fp32)  | Fork (fp16) |
+| -------------- | ------------ | ---------------- | ------------ | ----------- |
+| Standard       | 89 s (0.6x)  | 49 s             | 8.5 s (5.7x) | 3.3 s (15x) |
+| Taiko          | 61 s (0.5x)  | 33 s             | 3.5 s (9.6x) | 1.3 s (25x) |
 
 The sampled maps differ between the columns, because each path draws its random numbers differently. Averaged over the seeds the maps are of comparable size on both sides.
 
-Three more cards were tested on machines rented from vast.ai. Those machines have server CPUs from 2016, and on them the Python code that plans the guesses between decode steps took about as long as the GPU step itself. That is why the planner was rewritten in Rust. The numbers below are with the Rust planner.
+Five more cards were tested on machines rented from vast.ai. The machines of the first three have server CPUs from 2016, and on them the Python code that plans the guesses between decode steps took about as long as the GPU step itself. That is why the planner was rewritten in Rust. The numbers below are with the Rust planner. The GTX 1660 Ti has no tensor cores and gets a mode of its own, described under [NVIDIA: the tree decoder](#nvidia-the-tree-decoder).
 
 |                                  | Upstream | Fork   | Speedup |
 | -------------------------------- | -------- | ------ | ------- |
@@ -173,6 +173,25 @@ Three more cards were tested on machines rented from vast.ai. Those machines hav
 | RTX 3060 Ti, taiko               | 14.7 s   | 1.1 s  | 13x     |
 | RTX 4080 Super, standard         | 18.1 s   | 1.8 s  | 10x     |
 | RTX 4080 Super, taiko            | 12.0 s   | 0.88 s | 14x     |
+| RTX 5090, standard               | 15.3 s   | 0.97 s | 16x     |
+| RTX 5090, taiko                  | 8.1 s    | 0.38 s | 21x     |
+| GTX 1660 Ti, standard            | 51.5 s   | 7.6 s  | 6.8x    |
+| GTX 1660 Ti, taiko               | 29.7 s   | 4.0 s  | 7.5x    |
+
+#### New songs
+
+The first map of a new song also has to run the two audio encoders. Upstream does that for every map, so this is the like-for-like comparison.
+
+| First map of a new song  | Upstream | Fork   | Speedup |
+| ------------------------ | -------- | ------ | ------- |
+| RTX 2060 Super, standard | 49 s     | 3.9 s  | 13x     |
+| RTX 2060 Super, taiko    | 33 s     | 1.9 s  | 17x     |
+| RTX 5090, standard       | 15.3 s   | 1.05 s | 15x     |
+| RTX 5090, taiko          | 8.1 s    | 0.42 s | 19x     |
+| GTX 1660 Ti, standard    | 51.5 s   | 11.4 s | 4.5x    |
+| GTX 1660 Ti, taiko       | 29.7 s   | 5.9 s  | 5.1x    |
+
+On the M3 Max encoding a song takes about 2 s. The GTX 1660 Ti pays the most, because without tensor cores its encoder runs in fp32.
 
 #### Loading
 
@@ -256,6 +275,9 @@ Upstream already has a CUDA graph loop that replays one captured forward pass pe
 - One whole step is a single CUDA graph. It commits the rows that the previous step confirmed, runs the twelve decoder layers, applies the logits processors and does the nucleus draw. A step costs one graph replay and one small read-back.
 - The decoder is rewritten for this architecture as LLM-generated CUDA kernels. Only the shapes are compiled in. The weights are loaded from the checkpoint as usual and repacked once into the layout the kernels read, so gamemode fine-tunes and merged LoRAs run on the same kernels. The kernels are compiled at run time with NVRTC, the compiler library inside the PyTorch wheel, called through `ctypes`. There is no build step and no toolkit to install. Compiled kernels are cached in `~/.cache/mapperatorinator-kernels`.
 - On RTX cards the matrix products run on the tensor cores in fp16 (`mma.sync` with fp32 accumulation). The 2060 Super measured 7.0 TFLOPS in fp32 and 26.8 TFLOPS in fp16, so this matters a lot.
+- The exact fp32 mode and cards without tensor cores have a product kernel made of plain FMAs. With a handful of rows, what decides the speed is how often the small operand has to be fetched. So a block keeps a stretch of the inputs in shared memory and each thread holds a 4 by 4 tile of sums in registers. On a GTX 1660 Ti the products of one step take 2.2 ms this way, against 3.0 ms with cuBLAS. The first two designs of this kernel were slower than cuBLAS.
+- The GTX 16 series has no tensor cores, and half precision arithmetic is slower than fp32 there (a prompt pass in fp16 took five times longer). Its default keeps in fp16 only what a decode step reads from memory, the projection weights and the cached keys and values, and does all arithmetic in fp32. The prompt pass and the audio encoder stay in fp32 entirely. A step takes about 2.4 ms on a GTX 1660 Ti, down from about 4.5 ms.
+- Cards with well over a hundred SMs (RTX 4090 and 5090 class) are not bound by memory bandwidth as a whole. What limits them is how much one SM can request per unit of time and the latency of each request. There the same kernels are launched as more and smaller blocks. On an RTX 5090 a step went from 0.51 ms to 0.43 ms.
 - Each product kernel finishes the work that used to need separate kernels: bias, residual add, GELU, rotary embedding and the write into the key/value cache. RMSNorm weights are folded into the projection that follows. The weights are stored in the order the kernel reads them.
 - Attention is one kernel per head. It computes scores, softmax and the weighted sum of values in a single pass over the cache, the idea known as flash-decoding. The warps of a block each take a share of the cache slots and merge their running maximum and sum at the end.
 - Sampling is one kernel that does score processing, softmax, the top-p cut and the draw. It takes 15 µs. The same work as separate operations took about 190 µs.
@@ -293,8 +315,10 @@ Once decoding was fast, the fixed costs became visible.
 Speed is worth nothing if the model's output changes, so each stage of the work was checked against the stock loop. The test gives the stock PyTorch loop and the new backend the same random numbers and compares the tokens they emit.
 
 - On the Mac, in fp32, the tokens are identical on every slice that was compared: taiko (3,346 tokens), standard (1,146), mania 4K (2,610) and standard with guidance (3,790).
-- On CUDA with `tree_precision=fp32` the tokens are identical on taiko (2,260 tokens) and on guided standard (4,541 tokens). On unguided standard one token out of 2,049 differed, at a position where two candidates had the same probability to within rounding.
+- On CUDA with `tree_precision=fp32` the tokens are identical on taiko (2,260 tokens) and on guided standard (4,541 tokens). On unguided standard one token out of 2,049 differed, at a position where two candidates had the same probability to within rounding. The test was repeated after the fp32 products moved from cuBLAS to the fork's own kernels: taiko (2,176 tokens) and standard (4,402 tokens) are identical.
 - The CUDA default on RTX cards is fp16, and that mode is not bit-identical to fp32. Over about 2,900 real token positions its sampling distributions differ from fp32 by 0.06% on average (total variation distance), with a worst case of 3.6% at one position. A seed still gives the same map every time, but not the map that fp32 gives for that seed. Use `tree_precision=fp32` if you want the exact mode.
+- The default on the GTX 16 series stores the weights and caches of a decode step in fp16 and computes in fp32. Over about 5,700 token positions its distributions differ from fp32 by 0.03% to 0.1% on average, like the RTX mode. One of those positions was off by 61%. It reacts just as strongly when only the weights or only the caches are rounded, so that is a sensitive spot of the model and not of one code path. On an RTX 5090 the tensor-core mode showed nothing above 2.4% in 3,700 positions of the same audio.
+- A seed gives the same map in a long-lived process as in a fresh one. The Mac backend used to carry its guess statistics from one map to the next. Guesses do not change what the model computes, but the shape of a step nudges the last bits of its sums, and one benchmark seed has a position where that decided a draw. The statistics are now reset for every map, as on CUDA.
 - Guidance with prompts of different lengths is fixed, so it does not match the stock loop there. When the positive and negative prompts differ in length (for example 4 descriptors and 1 negative descriptor), the stock loop pads the shorter one and that prompt then attends to the padding. The new backends drop the padding, which is what the attention mask asks for. With as many negative descriptors as descriptors the prompts have the same length and the outputs match the stock loop.
 
 ### What did not help
@@ -307,16 +331,17 @@ Speed is worth nothing if the model's output changes, so each stage of the work 
 - Loading the two models in parallel threads. `from_pretrained` in transformers is not thread safe.
 - Folding the attention sums into the attention kernels to save 24 kernel launches per step, tried on the 30 and 40 series. A launch costs about 1 µs there, but the fused version needs one block per head instead of four and came out between 0.5% faster and 13% slower.
 - Tuning the block shapes of the kernels per card. On a 3060, a 3060 Ti and a 4080 Super every shape that was tried landed within about 1% of the default.
+- On the RTX 5090, touching a warp's share of the attention cache up front so that its loads overlap. Slower. A warp there already keeps several loads in flight.
+- On the GTX 1660 Ti, the tensor-core kernels. The card executes them, at 5.9 ms per step. Half precision through cuBLAS was worse still.
 
 ### Limits
 
 - V32 is the only model that was tested. Models with another backbone, beam search, `parallel=true`, `use_server=true` and super timing run on upstream's code as before.
 - The web UI goes through upstream's inference server and was not tested with this fork. Expect upstream speed there.
-- CUDA was measured on four cards: a 2060 Super on Windows, and a 3060, a 3060 Ti and a 4080 Super on Linux. Catch was not run on CUDA.
-- On the 30 and 40 series the decode step is bound by memory bandwidth, like on the 2060 Super. Sweeping the block shapes of the kernels changed the step time by about 1%, so there are no per-card kernel settings.
+- CUDA was measured on six cards: a 2060 Super on Windows, and a GTX 1660 Ti, a 3060, a 3060 Ti, a 4080 Super and a 5090 on Linux. Catch was not run on CUDA.
+- On the 30 and 40 series the decode step is bound by memory bandwidth, like on the 2060 Super. Sweeping the block shapes of the kernels changed the step time by about 1%, so these cards share one setting. Cards with 120 or more SMs get the setting found on the 5090. The 4090 is one of them and was not measured.
 - Rounds of 32 rows instead of 16 are supported on these cards (`TREE_WIDE=1`). Taiko and mania confirm about a sixth more tokens per step that way, but the step costs a tenth more, and the measured net gain was about 2% for taiko and nothing for standard. It is off by default.
-- The tensor core kernels need an RTX card (compute capability 7.5 or newer). Other NVIDIA cards use the fp32 kernels.
-- In the benchmark on the Mac, one standard seed gave a different map when it was repeated late in the same long-lived process. Fresh processes reproduced their maps exactly. This was not investigated yet.
+- The tensor core kernels need an RTX card. The GTX 16 series uses the mode described above. On it the audio encoder and the prompt passes are plain fp32 arithmetic at the card's limit, and they take about half of the time of a map. Older cards (GTX 10 series and before) default to fp32 and were not tested.
 - On a Mac, many generations back to back heat the machine up, and GPU throughput can drop to about a third until it cools down. A single run is not affected.
 
 ## See also

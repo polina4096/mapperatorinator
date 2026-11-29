@@ -1323,6 +1323,16 @@ def ensure_torch_device(model):
         model.to(target)
 
 
+def start_pass_mlx(model):
+    """Call at the start of a generation pass: forget what the guessers learned from earlier
+    passes. Guesses never change what the model is asked, but the shape of a step nudges the last
+    bits of its sums, and where two candidates are equally likely to within rounding that decides
+    the draw. Starting every pass the same way makes a seed give the same map late in a long-lived
+    process as in a fresh one."""
+    for dec in (model.__dict__.get("_mlx_decoders") or {}).values():
+        dec._guessers.clear()
+
+
 def get_mlx_decoder(model, precision: str = "fp32") -> "MLXDecoder":
     cache = model.__dict__.setdefault("_mlx_decoders", {})
     if precision not in cache:

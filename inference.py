@@ -144,11 +144,17 @@ def compile_device_and_seed(args: InferenceConfig, verbose=True):
         args.tree_decoder = False
     elif args.tree_decoder:
         if args.tree_precision == "auto":
-            # Half precision pays where the GPU has tensor cores (RTX 20 series and newer).
-            name = torch.cuda.get_device_name(0)
-            args.tree_precision = "fp16" if torch.cuda.get_device_capability(0) >= (7, 0) and "GTX" not in name else "fp32"
+            # Half precision pays where the GPU has tensor cores (RTX 20 series and newer). On the
+            # GTX 16 series it means half precision storage for what a decode step reads, with the
+            # arithmetic in fp32 (see TreeDecoder.mixed).
+            args.tree_precision = "fp16" if torch.cuda.get_device_capability(0) >= (7, 0) else "fp32"
         if verbose:
-            print(f"Using the tree decoder ({args.tree_precision}) for the encoder and decode loop."
+            mode = args.tree_precision
+            if mode == "fp16":
+                from osuT5.osuT5.inference.tree_decode import _has_tensor_cores
+                if not _has_tensor_cores(torch.device("cuda", 0)):
+                    mode = "fp16 storage, fp32 arithmetic"
+            print(f"Using the tree decoder ({mode}) for the encoder and decode loop."
                   + (" Set tree_precision=fp32 for output identical to the stock loop." if args.tree_precision != "fp32" else ""))
 
     # The MLX backend is the Apple-silicon counterpart of the fast decoder loop.

@@ -51,6 +51,10 @@ _TREE_TC = (tuple(int(v) for v in _env("TREE_ROW_SIZES", "16").split(",")), int(
             float(_env("TREE_FLOOR", 0.03)), int(_env("TREE_BRANCH", 4)))
 _TREE_PLAIN = (tuple(int(v) for v in _env("TREE_ROW_SIZES", "1,4,8,12").split(",")), int(_env("TREE_MAX_ROWS", 12)),
                float(_env("TREE_FLOOR", 0.05)), int(_env("TREE_BRANCH", 3)))
+# The same with half-precision storage (TreeDecoder.mixed): there a round of up to 8 rows is bound
+# by reading the weights and anything wider by arithmetic, and 8 rows measured best on a GTX 1660 Ti.
+_TREE_MIXED = (tuple(int(v) for v in _env("TREE_ROW_SIZES", "1,4,8").split(",")), int(_env("TREE_MAX_ROWS", 8)),
+               float(_env("TREE_FLOOR", 0.05)), int(_env("TREE_BRANCH", 3)))
 # TREE_WIDE=1 (unguided tensor-core rounds on Ampere and newer): a round takes 32 rows when the tree
 # has that many likely guesses and 16 otherwise. Taiko and mania confirm about a sixth more tokens
 # per round that way, but a 32-row round costs about a tenth more and the host step grows too:
@@ -73,11 +77,28 @@ _USE_KERNELS = os.environ.get("TREE_KERNELS", "1") != "0"
 _PROMPT_STEP = int(os.environ.get("TREE_PROMPT_STEP", 128))
 # Tensor-core rounds (see _TC_KERNELS) for fp16 storage on GPUs that have them; "0" disables.
 _USE_TC = os.environ.get("TREE_TC", "1") != "0"
-# Their blocking: (output groups of 8 per block, warps splitting the inputs) per projection.
+# Their blocking: (output groups of 8 per block, warps splitting the inputs) per projection, the
+# warps and blocks sharing a head's slots in the attention kernels, and how many chunks of weights
+# a warp requests before it starts multiplying.
 _TC_SHAPE = dict(OB_QKV=2, KS_QKV=4, OB_OUT=1, KS_OUT=4, OB_FC1=2, KS_FC1=4, OB_FC2=1, KS_FC2=8, OB_HEAD=1, KS_HEAD=4,
-                 ANW=4, ASPLIT=4)
-for _kv in filter(None, os.environ.get("TREE_TC_SHAPE", "").split(",")):
-    _TC_SHAPE[_kv.split("=")[0]] = int(_kv.split("=")[1])
+                 ANW=4, ASPLIT=4, GEMM_AHEAD=12)
+# GPUs with well over a hundred SMs (RTX 4090 / 5090 class). There a round is no longer bound by
+# the memory bandwidth as a whole but by what one SM can request per unit of time and by the
+# latency of each request, so the same work goes to more and smaller blocks and warps: measured
+# on an RTX 5090, 0.51 -> 0.42 ms for a round of 16 rows.
+_TC_SHAPE_MANY_SMS = dict(KS_QKV=8, KS_OUT=8, OB_FC1=1, KS_FC2=12, ASPLIT=8)
+_TC_SHAPE_ENV = {kv.split("=")[0]: int(kv.split("=")[1]) for kv in filter(None, os.environ.get("TREE_TC_SHAPE", "").split(","))}
+
+
+def _tc_shape(dev) -> dict:
+    sh = dict(_TC_SHAPE)
+    try:
+        if torch.cuda.get_device_properties(dev).multi_processor_count >= 120:
+            sh.update(_TC_SHAPE_MANY_SMS)
+    except Exception:
+        pass
+    sh.update(_TC_SHAPE_ENV)
+    return sh
 
 stats = {"rounds": 0, "rows": 0, "tokens": 0, "redraws": 0, "captures": 0, "capture_s": 0.0, "prefill_s": 0.0,
          "round_s": 0.0, "plan_s": 0.0, "native": 0}
@@ -98,6 +119,49 @@ def tree_supported(model) -> str | None:
     if b.activation_function != "gelu":
         return f"activation {b.activation_function} is not supported"
     return None
+
+
+_tensor_cores: dict = {}
+
+
+def _fp16_is_faster(dev) -> bool:
+    """A matrix product in half precision against the same in fp32: several times faster on
+    tensor cores, several times slower without them."""
+    a = torch.randn(1536, 1536, device=dev)
+    b = a.half()
+
+    def best(x):
+        t = float("inf")
+        for _ in range(4):
+            torch.cuda.synchronize(dev)
+            t0 = time.perf_counter()
+            x @ x
+            torch.cuda.synchronize(dev)
+            t = min(t, time.perf_counter() - t0)
+        return t
+    return best(b) < 0.7 * best(a)
+
+
+def _has_tensor_cores(dev) -> bool:
+    """Volta, Turing RTX and newer. Turing also came without tensor cores (GTX 16 series, MX 450,
+    Quadro T series): those cards execute the tensor-core instructions, and half precision
+    arithmetic in general, slower than plain fp32. RTX and GTX cards are told by their names,
+    anything else by a measurement."""
+    if dev.type != "cuda" or torch.cuda.get_device_capability(dev) < (7, 0):
+        return False
+    if _env("TREE_TC_GTX", "0") == "1":          # (for measurements)
+        return True
+    index = dev.index if dev.index is not None else torch.cuda.current_device()
+    if index not in _tensor_cores:
+        name = torch.cuda.get_device_name(dev)
+        _tensor_cores[index] = True if "RTX" in name else False if "GTX" in name else _fp16_is_faster(dev)
+    return _tensor_cores[index]
+
+
+def _tc_capable(dev) -> bool:
+    """Can the tensor-core rounds (_TC_KERNELS, sm_75 instructions) run here?"""
+    return (_USE_KERNELS and _USE_TC and _has_tensor_cores(dev)
+            and torch.cuda.get_device_capability(dev) >= (7, 5))
 
 
 def _target_device(model) -> torch.device:
@@ -122,7 +186,8 @@ def keep_torch_weights_on_cpu_tree(model, device):
 
 class _Layer:
     __slots__ = ("qkv_w", "qkv_b", "sa_o_w", "sa_o_b", "ca_q_w", "ca_q_b", "ca_o_w", "ca_o_b",
-                 "fc1_w", "fc1_b", "fc2_w", "fc2_b", "qkv_t", "sa_o_t", "ca_q_t", "ca_o_t", "fc1_t", "fc2_t")
+                 "fc1_w", "fc1_b", "fc2_w", "fc2_b", "qkv_t", "sa_o_t", "ca_q_t", "ca_o_t", "fc1_t", "fc2_t",
+                 "qkv_s", "sa_o_s", "ca_q_s", "ca_o_s", "fc1_s", "fc2_s", "qkv_h", "sa_o_h", "ca_q_h", "ca_o_h", "fc1_h", "fc2_h")
 
 
 class _Weights:
@@ -402,6 +467,8 @@ def precompute_encoder_outputs_tree(model, frames: torch.Tensor, precision: str 
     """Counterpart of server.precompute_encoder_outputs for models whose encoder takes only the
     mel spectrogram. Returns (N, L_enc, D) on the model's device, in the storage type of
     `precision` (the tree decoder converts a window to what it needs)."""
+    if precision == "fp16" and not _has_tensor_cores(_target_device(model)):
+        precision = "fp32"        # half precision arithmetic only pays on tensor cores
     # One-entry cache: generating several difficulties of a song in one process re-encodes
     # nothing. The key is a cheap fingerprint of the audio windows.
     step = max(1, frames.shape[-1] // 4096)
@@ -462,6 +529,26 @@ def _tiled(w: torch.Tensor) -> torch.Tensor:
 _Weights.tiled = staticmethod(_tiled)
 
 
+def _tiled4(w: torch.Tensor) -> torch.Tensor:
+    """(n_out, n_in) -> (output group of 4, pair of inputs, 2 inputs, 4 outputs): what a lane of
+    gemm_s loads at once."""
+    n_out, n_in = w.shape
+    return w.view(n_out // 4, 4, n_in // 2, 2).permute(0, 2, 3, 1).contiguous()
+
+
+def _soft_tiles(w: _Weights, half: bool = False) -> str:
+    """The projections' weights in gemm_s order, made once per set of weights: in the weights' own
+    type (attributes ending in _s) or rounded to fp16 (_h). -> the suffix."""
+    suffix = "_h" if half and not w.half else "_s"
+    if getattr(w, "proj" + suffix, None) is None:
+        cast = (lambda t: t.half()) if suffix == "_h" else (lambda t: t)
+        for L in w.layers:
+            for name in ("qkv", "sa_o", "ca_q", "ca_o", "fc1", "fc2"):
+                setattr(L, name + suffix, _tiled4(cast(getattr(L, name + "_w"))))
+        setattr(w, "proj" + suffix, _tiled4(cast(w.proj_wp)))
+    return suffix
+
+
 def _weights(model, precision: str = "fp32") -> _Weights:
     cache = model.__dict__.setdefault("_tree_weights", {})
     if precision not in cache:
@@ -508,6 +595,18 @@ typedef F4 W4;
 __device__ __forceinline__ float LD(wt v) { return v; }
 __device__ __forceinline__ wt ST(float f) { return f; }
 #endif
+// The attention caches have a storage type of their own: C16 keeps them in fp16 next to fp32 weights.
+#if defined(W16) || defined(C16)
+typedef unsigned short ct;
+struct __align__(8) C4 { ct a, b, c, d; };
+__device__ __forceinline__ float LDC(ct h) { float v; asm("cvt.f32.f16 %0, %1;" : "=f"(v) : "h"(h)); return v; }
+__device__ __forceinline__ ct STC(float f) { ct h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h; }
+#else
+typedef float ct;
+typedef F4 C4;
+__device__ __forceinline__ float LDC(ct v) { return v; }
+__device__ __forceinline__ ct STC(float f) { return f; }
+#endif
 
 // The first and last node of a captured round: copy the round's inputs from pinned host memory and
 // its sampled tokens back into it. (Kernels touching host memory directly cost a fraction of what
@@ -527,14 +626,14 @@ extern "C" __global__ void pull_prompt(const i64* hids, i64* gids, const unsigne
 
 // Move the K/V of the rows the previous round confirmed into sequence order.
 // gi[1] = how many, gi[2] = first destination slot, gi[O_SRC + j] = source slot (never below its destination).
-extern "C" __global__ void commit(wt* Kc, wt* Vc, const i64* gi) {
+extern "C" __global__ void commit(ct* Kc, ct* Vc, const i64* gi) {
     size_t c = (size_t) blockIdx.x * blockDim.x + threadIdx.x;      // (stream, layer, head, d)
     if (c >= (size_t) NB * NL * HD) return;
     int m = (int) gi[1];
     i64 base = gi[2];
     size_t at = (c / D) * TC * D + c % D;
-    wt* k = Kc + at;
-    wt* v = Vc + at;
+    ct* k = Kc + at;
+    ct* v = Vc + at;
     for (int j = 0; j < m; j++) {
         i64 src = gi[O_SRC + j];
         k[(base + j) * D] = k[src * D];
@@ -596,7 +695,7 @@ extern "C" __global__ void tcast_bias(const float* y, const wt* bias, float* qR)
 // Rotary embedding of the q and k thirds of qkv (NROWS, 3 HD) (+ bias) at each row's position;
 // q goes to qR (streams * H, R, D), k and v into the caches at the row's slot.
 extern "C" __global__ void rope_store(const float* qkv, const wt* bias, const float* cosT, const float* sinT, const i64* gi,
-                                      float* qR, wt* Kc, wt* Vc, int layer) {
+                                      float* qR, ct* Kc, ct* Vc, int layer) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= HD) return;
     int n = blockIdx.y, b = n / R, r = n % R, h = e / D, d = e % D;
@@ -609,22 +708,22 @@ extern "C" __global__ void rope_store(const float* qkv, const wt* bias, const fl
     float k0 = row[HD + e] + LD(bias[HD + e]), k1 = row[HD + ep] + LD(bias[HD + ep]);
     qR[((size_t) (b * H + h) * R + r) * D + d] = q0 * c + q1 * sn;
     size_t slot = ((((size_t) b * NL + layer) * H + h) * TC + pos0 + r) * D + d;
-    Kc[slot] = ST(k0 * c + k1 * sn);
-    Vc[slot] = ST(row[2 * HD + e] + LD(bias[2 * HD + e]));
+    Kc[slot] = STC(k0 * c + k1 * sn);
+    Vc[slot] = STC(row[2 * HD + e] + LD(bias[2 * HD + e]));
 }
 
 // acc[r] = the part of q[r] . key that falls to this lane: four lanes share a slot, each owning 16 of
 // the 64 features (four 4-wide loads of the key, each met by a 4-wide load of every row's query).
 // Lane 0 of the four ends up with the whole sums. kp: the key, q: (RX, D) queries, row-major.
 template <int RX>
-__device__ __forceinline__ void key_dot(const wt* kp, const float* q, float* acc) {
+__device__ __forceinline__ void key_dot(const ct* kp, const float* q, float* acc) {
     int l4 = threadIdx.x & 3;
     kp += 4 * l4;
     q += 4 * l4;
     for (int r = 0; r < RX; r++) acc[r] = 0.f;
     for (int c = 0; c < D / 16; c++) {
-        W4 kw = *(const W4*) (kp + 16 * c);
-        float k0 = LD(kw.a), k1 = LD(kw.b), k2 = LD(kw.c), k3 = LD(kw.d);
+        C4 kw = *(const C4*) (kp + 16 * c);
+        float k0 = LDC(kw.a), k1 = LDC(kw.b), k2 = LDC(kw.c), k3 = LDC(kw.d);
         for (int r = 0; r < RX; r++) {
             F4 qv = *(const F4*) (q + r * D + 16 * c);
             float a = acc[r];
@@ -640,7 +739,7 @@ __device__ __forceinline__ void key_dot(const wt* kp, const float* q, float* acc
 
 // S[g, t, r] = q[g, r] . K[g, t] for every slot t below pos0 + R, masked: g = stream * H + head.
 // A warp streams through 8 consecutive keys (4 lanes each) and shares the head's queries.
-extern "C" __global__ void self_scores(const float* qR, const wt* Kc, const i64* gi, const float* pad, float* S, int layer) {
+extern "C" __global__ void self_scores(const float* qR, const ct* Kc, const i64* gi, const float* pad, float* S, int layer) {
     int t = (blockIdx.x * blockDim.x + threadIdx.x) >> 2;
     i64 pos0 = gi[0], lim = pos0 + R;
     if ((t & ~7) >= lim) return;                       // the whole warp is past the end
@@ -660,7 +759,7 @@ extern "C" __global__ void self_scores(const float* qR, const wt* Kc, const i64*
     for (int r = R; r < QR; r++) out[r] = -INF;
 }
 
-extern "C" __global__ void cross_scores(const float* qR, const wt* cK, float* S, int layer) {
+extern "C" __global__ void cross_scores(const float* qR, const ct* cK, float* S, int layer) {
     int s = (blockIdx.x * blockDim.x + threadIdx.x) >> 2;       // SE is a multiple of 8
     int h = blockIdx.y;
     float acc[NROWS];
@@ -677,7 +776,7 @@ extern "C" __global__ void cross_scores(const float* qR, const wt* cK, float* S,
 // feature d and walks the slots: its warp streams through consecutive values and shares the
 // weights. Out: part[g, seg, r, d] = sum_t w[t, r] V[t, d], stat[g, seg] = (maximum[r], sum[r]).
 template <int QX, int SLOTS>
-__device__ __forceinline__ void attend_impl(const float* S, const wt* Vg, float* part, float* stat, int len) {
+__device__ __forceinline__ void attend_impl(const float* S, const ct* Vg, float* part, float* stat, int len) {
     int seg = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
     if (seg * SEG >= len) return;
     __shared__ F4 w4[SEG * QX / 4];
@@ -711,11 +810,11 @@ __device__ __forceinline__ void attend_impl(const float* S, const wt* Vg, float*
         float* st = stat + at * 2 * QX;
         for (int r = 0; r < QX; r++) { st[r] = m[r]; st[QX + r] = redz[0][r] + redz[1][r]; }
     }
-    const wt* v = Vg + (size_t) seg * SEG * D + tid;
+    const ct* v = Vg + (size_t) seg * SEG * D + tid;
     float acc[QX];
     for (int r = 0; r < QX; r++) acc[r] = 0.f;
     for (int i = 0; i < SEG; i++) {
-        float vv = LD(v[(size_t) i * D]);
+        float vv = LDC(v[(size_t) i * D]);
         for (int k = 0; k < QX / 4; k++) {
             F4 wv = w4[i * (QX / 4) + k];
             acc[4 * k] += vv * wv.a; acc[4 * k + 1] += vv * wv.b; acc[4 * k + 2] += vv * wv.c; acc[4 * k + 3] += vv * wv.d;
@@ -724,11 +823,11 @@ __device__ __forceinline__ void attend_impl(const float* S, const wt* Vg, float*
     float* o = part + at * QX * D + tid;
     for (int r = 0; r < QX; r++) o[r * D] = acc[r];
 }
-extern "C" __global__ void self_attend(const float* S, const wt* Vc, const i64* gi, float* part, float* stat, int layer) {
+extern "C" __global__ void self_attend(const float* S, const ct* Vc, const i64* gi, float* part, float* stat, int layer) {
     int g = blockIdx.y;
     attend_impl<QR, TC>(S, Vc + (((size_t) (g / H) * NL + layer) * H + g % H) * TC * D, part, stat, (int) (gi[0] + R));
 }
-extern "C" __global__ void cross_attend(const float* S, const wt* cV, const i64* gi, float* part, float* stat, int layer) {
+extern "C" __global__ void cross_attend(const float* S, const ct* cV, const i64* gi, float* part, float* stat, int layer) {
     attend_impl<QN, SE>(S, cV + ((size_t) layer * H + blockIdx.y) * SE * D, part, stat, SE);
 }
 
@@ -836,6 +935,192 @@ extern "C" __global__ void process_rows(const float* logits, float* scores, cons
         if (id < V) out[id] = v[j];
     }
 }
+
+
+// ---- projections without cuBLAS -----------------------------------------------------------------
+// y[r][o] = sum_k a[r][k] W[o][k] for a handful of rows, by plain FMAs: for GPUs without tensor
+// cores, and for fp32 weights anywhere. What decides the speed is how often the small operand has
+// to be fetched. So a block copies a stretch of SKB inputs (all rows) into shared memory and
+// serves SNG groups of 4 outputs from it, a warp per group. A lane keeps a tile of 4 outputs x 4
+// rows of sums in registers and takes every SPARTS-th pair of inputs of the stretch: per pair one
+// load of weights (2 inputs x 4 outputs, stored in that order: see _tiled4) and two of inputs.
+// The lanes of a tile meet through shuffles. The stretches meet in whatever reads the result:
+// P[stretch][row][output], added in stretch order (psum). Inputs come transposed: (input, row).
+#define SRP (NROWS <= 4 ? 4 : NROWS <= 8 ? 8 : NROWS <= 16 ? 16 : 32)     /* rows of an input tile */
+#define SQN (SRP / 4)
+#define SPARTS (32 / SQN)
+#define SKB (SRP <= 16 ? 384 : 192)
+#define SNG 16
+struct __align__(16) S16 { unsigned x, y, z, w; };
+__device__ __forceinline__ float sh2f(unsigned h) { float v; asm("cvt.f32.f16 %0, %1;" : "=f"(v) : "h"((unsigned short) h)); return v; }
+template <int N_IN>
+__device__ __forceinline__ void gemm_s(const float* __restrict__ At, const void* __restrict__ Wt, float* __restrict__ P, int n_out) {
+    constexpr int STEPS = SKB / 2 / SPARTS;
+    static_assert(N_IN % SKB == 0, "the inputs must split into whole stretches");
+    __shared__ F4 As[SKB * SQN];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, q = lane % SQN, part = lane / SQN;
+    int og = blockIdx.x * SNG + warp, kb = blockIdx.y;
+    const F4* src = (const F4*) At + (size_t) kb * SKB * SQN;
+    for (int i = threadIdx.x; i < SKB * SQN; i += SNG * 32) As[i] = src[i];
+    __syncthreads();
+    float acc[4][4];
+    #pragma unroll
+    for (int o = 0; o < 4; o++) { acc[o][0] = 0.f; acc[o][1] = 0.f; acc[o][2] = 0.f; acc[o][3] = 0.f; }
+    size_t wbase = (size_t) og * (N_IN / 2) + (size_t) kb * (SKB / 2);
+    #pragma unroll 2
+    for (int i = 0; i < STEPS; i++) {
+        int kp = part + SPARTS * i;
+        float w[8];
+#if defined(W16) || defined(SW16)
+        S16 wv = ((const S16*) Wt)[wbase + kp];
+        w[0] = sh2f(wv.x & 0xffff); w[1] = sh2f(wv.x >> 16); w[2] = sh2f(wv.y & 0xffff); w[3] = sh2f(wv.y >> 16);
+        w[4] = sh2f(wv.z & 0xffff); w[5] = sh2f(wv.z >> 16); w[6] = sh2f(wv.w & 0xffff); w[7] = sh2f(wv.w >> 16);
+#else
+        const F4* wp = (const F4*) Wt + (wbase + kp) * 2;
+        F4 w0 = wp[0], w1 = wp[1];
+        w[0] = w0.a; w[1] = w0.b; w[2] = w0.c; w[3] = w0.d; w[4] = w1.a; w[5] = w1.b; w[6] = w1.c; w[7] = w1.d;
+#endif
+        #pragma unroll
+        for (int kk = 0; kk < 2; kk++) {
+            F4 a = As[(2 * kp + kk) * SQN + q];
+            #pragma unroll
+            for (int o = 0; o < 4; o++) {
+                float wo = w[kk * 4 + o];
+                acc[o][0] = __fmaf_rn(a.a, wo, acc[o][0]);
+                acc[o][1] = __fmaf_rn(a.b, wo, acc[o][1]);
+                acc[o][2] = __fmaf_rn(a.c, wo, acc[o][2]);
+                acc[o][3] = __fmaf_rn(a.d, wo, acc[o][3]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int o = 0; o < 4; o++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float v = acc[o][j];
+            #pragma unroll
+            for (int sh = SQN; sh < 32; sh <<= 1) v += __shfl_xor_sync(0xffffffffu, v, sh);
+            acc[o][j] = v;
+        }
+    if (part == 0) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int r = 4 * q + j;
+            if (r < NROWS) {
+                F4 v = {acc[0][j], acc[1][j], acc[2][j], acc[3][j]};
+                *(F4*) (P + ((size_t) kb * NROWS + r) * n_out + og * 4) = v;
+            }
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(SNG * 32) gemm_sa(const float* At, const void* Wt, float* P, int n_out) { gemm_s<DM>(At, Wt, P, n_out); }
+extern "C" __global__ void __launch_bounds__(SNG * 32) gemm_sb(const float* At, const void* Wt, float* P, int n_out) { gemm_s<FC>(At, Wt, P, n_out); }
+
+// A projection's result from its stretches: P[stretch][row][output], `width` outputs per row.
+__device__ __forceinline__ float psum(const float* __restrict__ P, int nkb, int n, int width, int o) {
+    float v = P[(size_t) n * width + o];
+    for (int kb = 1; kb < nkb; kb++) v += P[((size_t) kb * NROWS + n) * width + o];
+    return v;
+}
+extern "C" __global__ void sum_parts(const float* P, int nkb, float* y, int width) {
+    int o = blockIdx.x * blockDim.x + threadIdx.x, n = blockIdx.y;
+    if (o < width) y[(size_t) n * width + o] = psum(P, nkb, n, width, o);
+}
+// The glue kernels above, reading such results and writing the next projection's input transposed.
+extern "C" __global__ void scale_rows_t(const float* x, float* ht, float eps) {
+    int n = blockIdx.x, tid = threadIdx.x, bd = blockDim.x;
+    const float* xr = x + (size_t) n * DM;
+    __shared__ float part[32];
+    __shared__ float scale;
+    float a = 0.f;
+    for (int i = tid; i < DM; i += bd) { float v = xr[i]; a += v * v; }
+    for (int k = 16; k > 0; k >>= 1) a += __shfl_down_sync(0xffffffffu, a, k);
+    if ((tid & 31) == 0) part[tid >> 5] = a;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.f;
+        for (int w = 0; w < (bd >> 5); w++) t += part[w];
+        scale = rsqrtf(t / DM + eps);
+    }
+    __syncthreads();
+    float s = scale;
+    for (int i = tid; i < DM; i += bd) ht[(size_t) i * SRP + n] = xr[i] * s;
+}
+// The residual update after a projection and the norm of the result in one go, a block per row:
+// x[n] += P + bias, then ht[., n] = x[n] * rsqrt(mean(x[n]^2) + eps) for the next projection.
+extern "C" __global__ void add_scale_t(const float* P, int nkb, const wt* bias, float* x, float* ht, float eps) {
+    int n = blockIdx.x, tid = threadIdx.x, bd = blockDim.x;
+    float* xr = x + (size_t) n * DM;
+    __shared__ float part[32];
+    __shared__ float scale;
+    float a = 0.f;
+    for (int i = tid; i < DM; i += bd) {
+        float v = xr[i] + (psum(P, nkb, n, DM, i) + LD(bias[i]));
+        xr[i] = v;
+        a += v * v;
+    }
+    for (int k = 16; k > 0; k >>= 1) a += __shfl_down_sync(0xffffffffu, a, k);
+    if ((tid & 31) == 0) part[tid >> 5] = a;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.f;
+        for (int w = 0; w < (bd >> 5); w++) t += part[w];
+        scale = rsqrtf(t / DM + eps);
+    }
+    __syncthreads();
+    float s = scale;
+    for (int i = tid; i < DM; i += bd) ht[(size_t) i * SRP + n] = xr[i] * s;
+}
+extern "C" __global__ void gelu_bias_t(const float* P, int nkb, const wt* bias, float* fat) {
+    int o = blockIdx.x * blockDim.x + threadIdx.x, n = blockIdx.y;
+    if (o >= FC) return;
+    float v = psum(P, nkb, n, FC, o) + LD(bias[o]);
+    fat[(size_t) o * SRP + n] = 0.5f * v * (1.f + erff(v * 0.70710678118654752f));
+}
+extern "C" __global__ void tcast_bias_p(const float* P, int nkb, const wt* bias, float* qR) {
+    int e = blockIdx.x * blockDim.x + threadIdx.x, n = blockIdx.y;
+    if (e < HD) qR[((size_t) (e / D) * NROWS + n) * D + e % D] = psum(P, nkb, n, HD, e) + LD(bias[e]);
+}
+extern "C" __global__ void rope_store_p(const float* P, int nkb, const wt* bias, const float* cosT, const float* sinT,
+                                        const i64* gi, float* qR, ct* Kc, ct* Vc, int layer) {
+    int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= HD) return;
+    int n = blockIdx.y, b = n / R, r = n % R, h = e / D, d = e % D;
+    i64 pos0 = gi[0];
+    i64 p = pos0 + gi[O_DEP + r];
+    float c = cosT[p * D + d], sn = sinT[p * D + d];
+    int ep = d < D / 2 ? e + D / 2 : e - D / 2;
+    float q0 = psum(P, nkb, n, 3 * HD, e) + LD(bias[e]), q1 = psum(P, nkb, n, 3 * HD, ep) + LD(bias[ep]);
+    float k0 = psum(P, nkb, n, 3 * HD, HD + e) + LD(bias[HD + e]), k1 = psum(P, nkb, n, 3 * HD, HD + ep) + LD(bias[HD + ep]);
+    qR[((size_t) (b * H + h) * R + r) * D + d] = q0 * c + q1 * sn;
+    size_t slot = ((((size_t) b * NL + layer) * H + h) * TC + pos0 + r) * D + d;
+    Kc[slot] = STC(k0 * c + k1 * sn);
+    Vc[slot] = STC(psum(P, nkb, n, 3 * HD, 2 * HD + e) + LD(bias[2 * HD + e]));
+}
+// attend_sum_impl with the output transposed and in fp32: ot[head * D + d][stream * RX + r].
+template <int RX, int QX, int SLOTS>
+__device__ __forceinline__ void attend_sum_t(const float* part, const float* stat, float* ot, int len) {
+    int d = threadIdx.x, g = blockIdx.y / RX, r = blockIdx.y % RX;
+    int nseg = (len + SEG - 1) / SEG;
+    const float* st = stat + (size_t) g * (SLOTS / SEG) * 2 * QX + r;
+    const float* p = part + ((size_t) g * (SLOTS / SEG) * QX + r) * D + d;
+    float top = -INF;
+    for (int seg = 0; seg < nseg; seg++) top = fmaxf(top, st[seg * 2 * QX]);
+    float tot = 0.f, z = 0.f;
+    for (int seg = 0; seg < nseg; seg++) {
+        float ms = st[seg * 2 * QX];
+        float sc = ms == -INF ? 0.f : expf(ms - top);
+        tot += sc * p[(size_t) seg * QX * D];
+        z += sc * st[seg * 2 * QX + QX];
+    }
+    ot[(size_t) ((g % H) * D + d) * SRP + (g / H) * RX + r] = tot / z;
+}
+extern "C" __global__ void self_attend_sum_t(const float* part, const float* stat, const i64* gi, float* ot) {
+    attend_sum_t<R, QR, TC>(part, stat, ot, (int) (gi[0] + R));
+}
+extern "C" __global__ void cross_attend_sum_t(const float* part, const float* stat, const i64* gi, float* ot) {
+    attend_sum_t<NROWS, QN, SE>(part, stat, ot, SE);
+}
 '''
 
 
@@ -909,6 +1194,8 @@ __device__ __forceinline__ void gemm_tc(const wt* __restrict__ A, const wt* __re
                                         const unsigned long long* __restrict__ nacc_r, unsigned long long* __restrict__ nacc_w,
                                         unsigned long long* __restrict__ nacc_z, float eps) {
     constexpr int KCH = N_IN / 32 / KS;        // 32-input chunks per warp
+    static_assert(KCH * 32 * KS == N_IN, "the warps must split the inputs into whole 32-input chunks");
+    static_assert(EP != EP_QKV || OB % 2 == 0, "the rotary epilogue pairs two output groups per block");
     constexpr int ROWS = MT * 16, COLS = OB * 8;
     __shared__ float red[KS][ROWS][COLS + 1];
     __shared__ float rs[ROWS];
@@ -957,22 +1244,39 @@ __device__ __forceinline__ void gemm_tc(const wt* __restrict__ A, const wt* __re
     const wt* wp[OB];
     #pragma unroll
     for (int j = 0; j < OB; j++) wp[j] = W + (((size_t) (ob[j] / 8) * (N_IN / 32) + warp * KCH) * 32 + lane) * 8;
+    // A warp's loads are issued in order and each waits for nothing, but arithmetic waits for its
+    // operands: with load, multiply, load, multiply the memory latencies add up. So the loads of a
+    // group of chunks all go out first (GW chunks of weights and inputs), then their products.
+    constexpr int GW = KCH < GEMM_AHEAD ? KCH : GEMM_AHEAD;
     #pragma unroll
-    for (int c = 0; c < KCH; c++) {
-        U4 wv[OB], a0[MT], a8[MT];
+    for (int c0 = 0; c0 < KCH; c0 += GW) {
+        U4 wv[GW][OB], a0[GW][MT], a8[GW][MT];
         #pragma unroll
-        for (int j = 0; j < OB; j++) wv[j] = *(const U4*) (wp[j] + c * 256);
-        #pragma unroll
-        for (int m = 0; m < MT; m++) {
-            a0[m] = *(const U4*) (ap + (m * 16 + g) * N_IN + c * 32);
-            a8[m] = *(const U4*) (ap + (m * 16 + g + 8) * N_IN + c * 32);
+        for (int c = 0; c < GW; c++) {
+            if (c0 + c >= KCH) break;
+            #pragma unroll
+            for (int j = 0; j < OB; j++) wv[c][j] = *(const U4*) (wp[j] + (c0 + c) * 256);
         }
         #pragma unroll
-        for (int kc = 0; kc < 4; kc++)
+        for (int c = 0; c < GW; c++) {
+            if (c0 + c >= KCH) break;
             #pragma unroll
-            for (int j = 0; j < OB; j++)
+            for (int m = 0; m < MT; m++) {
+                a0[c][m] = *(const U4*) (ap + (m * 16 + g) * N_IN + (c0 + c) * 32);
+                a8[c][m] = *(const U4*) (ap + (m * 16 + g + 8) * N_IN + (c0 + c) * 32);
+            }
+        }
+        #pragma unroll
+        for (int c = 0; c < GW; c++) {
+            if (c0 + c >= KCH) break;
+            #pragma unroll
+            for (int kc = 0; kc < 4; kc++)
                 #pragma unroll
-                for (int m = 0; m < MT; m++) mma8(acc[j][m], word(a0[m], kc), word(a8[m], kc), word(wv[j], kc));
+                for (int j = 0; j < OB; j++)
+                    #pragma unroll
+                    for (int m = 0; m < MT; m++)
+                        mma8(acc[j][m], word(a0[c][m], kc), word(a8[c][m], kc), word(wv[c][j], kc));
+        }
     }
     #pragma unroll
     for (int j = 0; j < OB; j++)
@@ -1596,14 +1900,22 @@ class TreeDecoder:
     """Cache, static buffers and captured rounds for a fixed number of streams (1, or 2 with guidance)."""
 
     def __init__(self, model, streams: int, precision: str = "fp32"):
-        self.w = w = _weights(model, precision)
+        dev = _target_device(model)
+        # "fp16" on a GPU without tensor cores: half precision only for what a round streams
+        # through, the projections' weights and the attention caches (see gemm_s). The arithmetic,
+        # the prompt pass and every other operand stay in fp32.
+        self.mixed = (precision == "fp16" and dev.type == "cuda" and not _tc_capable(dev) and _USE_KERNELS
+                      and _env("TREE_SOFT", "1") != "0")
+        self.w = w = _weights(model, "fp32" if self.mixed else precision)
+        self.mix_w = self.mixed and "w" in _env("TREE_MIXED_PARTS", "wc")     # (for measurements: one without the other)
+        self.mix_c = self.mixed and "c" in _env("TREE_MIXED_PARTS", "wc")
+        self.cdtype = torch.float16 if self.mix_c else w.dtype     # storage type of the attention caches
         self.B = B = streams
-        dev = w.device
         self.use_graphs = dev.type == "cuda"
         self.use_kernels = self.use_graphs and _USE_KERNELS
         self.cap = w.max_positions
         # Self-attention keys (rotated) and values: (streams, layers, heads, slots, head_dim).
-        self.K = torch.zeros((B, w.n, w.H, self.cap, w.D), dtype=w.dtype, device=dev)
+        self.K = torch.zeros((B, w.n, w.H, self.cap, w.D), dtype=self.cdtype, device=dev)
         self.V = torch.zeros_like(self.K)
         self.cK = self.cV = None                 # (layers, heads, S, head_dim), set per window
         self.pad_mask = torch.zeros((B, self.cap), dtype=torch.float32, device=dev)
@@ -1664,19 +1976,40 @@ class TreeDecoder:
             self.Sc = self.part_c = self.stat_c = None           # allocated with the cross cache
             self.cos32, self.sin32 = w.cos.float().contiguous(), w.sin.float().contiguous()
         cap = torch.cuda.get_device_capability(dev) if dev.type == "cuda" else (0, 0)
-        self.use_tc = (self.use_kernels and w.half and _USE_TC and cap >= (7, 5) and w.D == 64
-                       and "GTX" not in torch.cuda.get_device_name(dev))
+        self.use_tc = self.use_kernels and w.half and w.D == 64 and _tc_capable(dev)
         if self.use_tc:
             self.xh = torch.zeros((B * R, w.d), dtype=w.dtype, device=dev)             # fp16 copy of the residual stream
             self.nacc = torch.zeros((2, 32), dtype=torch.int64, device=dev)            # its row sums of squares (fixed point)
             self.qtc = torch.zeros((B * w.H, 32, w.D), dtype=torch.float32, device=dev)   # self-attention queries
             self.q2tc = torch.zeros((w.H, 32, w.D), dtype=torch.float32, device=dev)      # cross-attention queries
             units = 2 * B * w.H + 2 * w.H        # self-attention (group, row tile), then cross-attention (head, row tile)
-            npw = _TC_SHAPE["ASPLIT"] * _TC_SHAPE["ANW"]
+            self.sh = _tc_shape(dev)
+            npw = self.sh["ASPLIT"] * self.sh["ANW"]
             self.att_m = torch.zeros(units * npw * 16, dtype=torch.float32, device=dev)
             self.att_l = torch.zeros_like(self.att_m)
             self.att_o = torch.zeros(units * npw * 16 * w.D, dtype=torch.float32, device=dev)
-        self.row_sizes, self.max_rows, self.floor, self.branch = _TREE_TC if self.use_tc else _TREE_PLAIN
+        self.row_sizes, self.max_rows, self.floor, self.branch = (
+            _TREE_TC if self.use_tc else _TREE_MIXED if self.mixed else _TREE_PLAIN)
+        # The projections of the other rounds: kernels of our own (gemm_s) where the model's sizes
+        # suit them, else cuBLAS.
+        HD_ = w.H * w.D
+        self.use_soft = (self.use_kernels and not self.use_tc and _env("TREE_SOFT", "1") != "0" and w.D == 64
+                         and w.d % 384 == 0 and w.fc_dim % 384 == 0 and HD_ == w.d and w.vocab_pad % 64 == 0
+                         and B * self.max_rows <= 32)
+        if self.mixed and not self.use_soft:     # no kernels for it after all: plain fp32
+            self.mixed, self.mix_w, self.mix_c, self.cdtype = False, False, False, w.dtype
+            self.row_sizes, self.max_rows, self.floor, self.branch = _TREE_PLAIN
+            self.K, self.V = self.K.to(w.dtype), self.V.to(w.dtype)
+        if self.use_soft:
+            self.tiles = _soft_tiles(w, self.mix_w)
+            f32 = dict(dtype=torch.float32, device=dev)
+            self.ht = torch.zeros(w.d * 32, **f32)               # a projection's input, (inputs, rows)
+            self.ot = torch.zeros(HD_ * 32, **f32)
+            self.fat = torch.zeros(w.fc_dim * 32, **f32)
+            self.pq = torch.zeros(4 * 32 * 3 * HD_, **f32)       # a projection's result per stretch of inputs
+            self.py = torch.zeros(16 * 32 * w.d, **f32)
+            self.pf = torch.zeros(4 * 32 * w.fc_dim, **f32)
+            self.pl = torch.zeros(4 * 32 * w.vocab_pad, **f32)
         if (self.use_tc and self.B == 1 and cap >= (8, 0) and _env("TREE_WIDE", "0") == "1"
                 and "TREE_ROW_SIZES" not in os.environ and "TREE_MAX_ROWS" not in os.environ):
             self.row_sizes, self.max_rows, self.floor, self.branch = _TREE_TC_WIDE
@@ -1705,7 +2038,7 @@ class TreeDecoder:
             return
         if S % 64:
             raise RuntimeError("the tree decoder needs an encoder length that is a multiple of 64")
-        self.cK = torch.empty((w.n, w.H, S, w.D), dtype=w.dtype, device=w.device)
+        self.cK = torch.empty((w.n, w.H, S, w.D), dtype=self.cdtype, device=w.device)
         self.cV = torch.empty_like(self.cK)
         self.g_enc = torch.zeros((S, w.d), dtype=w.dtype, device=w.device)
         if self.use_kernels:
@@ -1730,6 +2063,8 @@ class TreeDecoder:
         self.cK.copy_(ckv[:, :, 0].permute(1, 2, 0, 3))
         self.cV.copy_(ckv[:, :, 1].permute(1, 2, 0, 3))
         ck, cv = self.cK, self.cV
+        if self.cdtype != w.dtype:            # the prompt's own rows attend in the weights' type
+            ck, cv = ck.to(w.dtype), cv.to(w.dtype)
 
         x = w.embed[ids]                                                   # (B, P, d)
         cos, sin = w.cos[:P], w.sin[:P]
@@ -2023,6 +2358,8 @@ class TreeDecoder:
         commit the previous round's confirmed rows, run R tree rows per stream, sample after
         every row. Reads gi/gf, writes out/out_s; shapes are static per (R, T)."""
         w, B = self.w, self.B
+        if self.cdtype != w.dtype:
+            raise RuntimeError("the PyTorch-op round does not take caches in another type than the weights")
         n, H, D = w.n, w.H, w.D
         HD, N, C = H * D, B * R, _MAX_CHAIN
         gi = self.gi
@@ -2079,9 +2416,13 @@ class TreeDecoder:
                            O_TS=self.o_ts, O_ACT=self.o_act, O_SCALE=self.o_scale)
             if w.half:
                 defines["W16"] = 1
+            if self.mix_c:
+                defines["C16"] = 1
+            if self.mix_w:
+                defines["SW16"] = 1
             src = _KERNELS
             if self.use_tc:
-                defines.update(_TC_SHAPE, VPAD=w.vocab_pad, VOC=w.vocab)
+                defines.update(self.sh, VPAD=w.vocab_pad, VOC=w.vocab)
                 src = _KERNELS + _TC_KERNELS
             m = self._modules[R] = cukern.Module(src, defines)
         return m
@@ -2133,6 +2474,60 @@ class TreeDecoder:
                           w.vocab, w.vocab_pad, spec.ts_lo, float(spec.temperature), lb[0], lb[1], lb[2], lb[3])
         self.out[:R].copy_(self._pick(spec, self.out_s[:R], self.gf[0:R]))
 
+    def _round_soft(self, spec, R: int, T: int = 0):
+        """The round of _round_kernels with the projections as kernels of our own (gemm_s) instead
+        of cuBLAS; their results arrive as partial sums that the glue kernels add up."""
+        w, B, gi = self.w, self.B, self.gi
+        n, H, D, d, FC = w.n, w.H, w.D, w.d, w.fc_dim
+        HD, N, G, S = H * D, B * R, B * H, self.cK.shape[2]
+        if N > 32:                               # more rows than a tile of gemm_s holds
+            return self._round_kernels(spec, R, T)
+        k = self._module(R).kernel
+        x, ht, ot, fat, py = self.x, self.ht, self.ot, self.fat, self.py
+        ceil = lambda a, b: -(-a // b)
+        per_row = lambda width: (ceil(width, 256), N)
+        stretch = 384 if N <= 16 else 192        # SKB of the kernels
+        ka, kb = d // stretch, FC // stretch     # partial sums of a projection of d / FC inputs
+
+        T = lambda holder, name: getattr(holder, name + self.tiles)
+
+        def proj(name, At, W, P, n_out, n_in):
+            k(name)((n_out // 64, n_in // stretch), (512,), At, W, P, n_out)
+
+        k("commit")((ceil(B * n * HD, 256),), (256,), self.K, self.V, gi)
+        k("embed_rows")(per_row(d), (256,), w.embed, gi, x)
+        k("scale_rows_t")((N,), (256,), x, ht, w.eps)
+        for i, L in enumerate(w.layers):
+            proj("gemm_sa", ht, T(L, "qkv"), self.pq, 3 * HD, d)
+            k("rope_store_p")(per_row(HD), (256,), self.pq, ka, L.qkv_b, self.cos32, self.sin32, gi, self.qT, self.K, self.V, i)
+            k("self_scores")((ceil(self.cap, 32), G), (128,), self.qT, self.K, gi, self.pad_mask, self.Ss, i)
+            k("self_attend")((self.cap // 64, G), (64,), self.Ss, self.V, gi, self.part_s, self.stat_s, i)
+            k("self_attend_sum_t")((1, G * R), (D,), self.part_s, self.stat_s, gi, ot)
+            proj("gemm_sa", ot, T(L, "sa_o"), py, d, HD)
+            k("add_scale_t")((N,), (256,), py, ka, L.sa_o_b, x, ht, w.eps)
+
+            proj("gemm_sa", ht, T(L, "ca_q"), py, HD, d)
+            k("tcast_bias_p")(per_row(HD), (256,), py, ka, L.ca_q_b, self.q2T)
+            k("cross_scores")((S // 32, H), (128,), self.q2T, self.cK, self.Sc, i)
+            k("cross_attend")((S // 64, H), (64,), self.Sc, self.cV, gi, self.part_c, self.stat_c, i)
+            k("cross_attend_sum_t")((1, H * N), (D,), self.part_c, self.stat_c, gi, ot)
+            proj("gemm_sa", ot, T(L, "ca_o"), py, d, HD)
+            k("add_scale_t")((N,), (256,), py, ka, L.ca_o_b, x, ht, w.eps)
+
+            proj("gemm_sa", ht, T(L, "fc1"), self.pf, FC, d)
+            k("gelu_bias_t")(per_row(FC), (256,), self.pf, ka, L.fc1_b, fat)
+            proj("gemm_sb", fat, T(L, "fc2"), py, d, FC)
+            k("add_scale_t")((N,), (256,), py, kb, L.fc2_b, x, ht, w.eps)      # the norm of the next layer, or the final one
+        proj("gemm_sa", ht, T(w, "proj"), self.pl, w.vocab_pad, d)
+        k("sum_parts")(per_row(w.vocab_pad), (256,), self.pl, ka, self.logits, w.vocab_pad)
+        if w.vocab > 4096:          # the processing kernel covers 16 tokens per thread
+            return self._sample_rows(spec, self.logits[:N, :w.vocab], R)
+        lb = spec.lookback or (0, 0, 0, 0)
+        k("process_rows")((R,), (256,), self.logits, self.out_s, gi, self.gf,
+                          self._bias_vector(spec) if spec.timeshift_bias != 0 else None,
+                          w.vocab, w.vocab_pad, spec.ts_lo, float(spec.temperature), lb[0], lb[1], lb[2], lb[3])
+        self.out[:R].copy_(self._pick(spec, self.out_s[:R], self.gf[0:R]))
+
     def _round_tc(self, spec, R: int, T: int = 0):
         """The same round on the tensor cores (fp16 storage; see _TC_KERNELS)."""
         w, B, gi = self.w, self.B, self.gi
@@ -2142,7 +2537,7 @@ class TreeDecoder:
         S = self.cK.shape[2]
         k = self._module(R).kernel
         x, h, o, fa = self.x, self.h, self.o, self.fa
-        sh = _TC_SHAPE
+        sh = self.sh
         ceil = lambda a, b: -(-a // b)
         out_blocks = d // (8 * sh["OB_OUT"])
 
@@ -2183,6 +2578,8 @@ class TreeDecoder:
     def _round_fn(self):
         if self.use_tc:
             return self._round_tc
+        if self.use_soft:
+            return self._round_soft
         return self._round_kernels if self.use_kernels else self._round_torch
 
     def round_graph(self, spec, R: int, T: int):

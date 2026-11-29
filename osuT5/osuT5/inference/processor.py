@@ -15,7 +15,7 @@ from config import InferenceConfig
 from .compiled_decode import model_generate_compiled
 from .tree_decode import model_generate_tree, precompute_encoder_outputs_tree, tree_encoder_supported, start_pass
 from .mlx_decode import (model_generate_mlx, precompute_encoder_outputs_mlx, mlx_encoder_supported,
-                         ensure_torch_device)
+                         ensure_torch_device, start_pass_mlx)
 from .server import InferenceClient, model_generate, model_forward, precompute_encoder_outputs
 from ..dataset.osu_parser import OsuParser
 from ..dataset.data_utils import (update_event_times, remove_events_of_type, get_hold_note_ratio,
@@ -292,6 +292,8 @@ class Processor(object):
         self._reset_generation_stats()
         if self.tree_decoder:
             start_pass(self.model)
+        if self.mlx and not isinstance(self.model, InferenceClient):
+            start_pass_mlx(self.model)
         if isinstance(self.model, InferenceClient):
             with self.model:
                 generate_func(**inputs)
