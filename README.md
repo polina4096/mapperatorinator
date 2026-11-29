@@ -1,17 +1,18 @@
 # Mapperatorinator, fast inference fork
 
-This is a fork of [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator), the model that generates fully featured osu! beatmaps for all gamemodes from a song's audio. The model, its weights and its sampling rules are the same as upstream. The fork changes how inference is executed, so that generating a map on your own machine takes seconds.
+A fork of [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) that generates a map for a 60s song in 1-3s on an RTX 2060 Super (15x-25x faster than upstream) and in 4-7s on an M3 Max (50x). Same model, same weights, same sampling rules.
 
 What is different here:
 
-- On Apple silicon the audio encoder and the decode loop run on a new [MLX](https://github.com/ml-explore/mlx) backend with custom Metal kernels. A map for a 60 s song generates in 4 to 7 s on an M3 Max, about 50 times faster than upstream.
-- On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60 s song generates in 1.3 to 3.3 s on an RTX 2060 Super, 15 to 25 times faster than upstream's own fast path, and in 0.9 to 1.8 s on an RTX 4080 Super.
+- On Apple silicon the audio encoder and the decode loop run on a new [MLX](https://github.com/ml-explore/mlx) backend with custom Metal kernels. A map for a 60s song generates in 4-7s on an M3 Max (50x).
+- On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60s song generates in 1.3 to 3.3s on an RTX 2060 Super (15x-25x) and in 0.9-1.8 s on an RTX 4080 Super (10x-14x).
 - Both backends decode several tokens per step by guessing ahead and keeping only the guesses the model confirms. With the same random numbers they emit the same tokens as the stock PyTorch loop. The half precision default on RTX cards is the one exception, see [Correctness](#correctness).
 - Three small tools: `quick.py` keeps the models loaded between maps, `mapset.py` generates several difficulties in one run, `known.py` tells you if the model knows a mapper or a beatmap.
 
 The new backends are on by default and the commands are the same as upstream's. [How it got faster](#how-it-got-faster) explains the work and has the measurements.
 
-### Use this tool responsibly. Always disclose the use of AI in your beatmaps.
+### Use this tool responsibly.
+### Always disclose the use of AI in your beatmaps.
 
 ## Installation
 
@@ -114,12 +115,12 @@ It reads the tokenizer of the downloaded V32 model, so it needs no GPU and answe
 
 ### Backend switches
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `mlx` | `true` | Apple silicon backend. `mlx=false` gives the stock PyTorch path. |
-| `tree_decoder` | `true` | CUDA backend. `tree_decoder=false` gives upstream's CUDA graph loop. |
-| `tree_precision` | `auto` | `fp16` on RTX cards, `fp32` elsewhere. `tree_precision=fp32` is the exact mode and 2 to 3 times slower. |
-| `mlx_speculate`, `tree_speculate` | `true` | Guess ahead. `false` decodes one token per step. |
+| Setting                           | Default | Meaning                                                                                                 |
+| --------------------------------- | ------- | ------------------------------------------------------------------------------------------------------- |
+| `mlx`                             | `true`  | Apple silicon backend. `mlx=false` gives the stock PyTorch path.                                        |
+| `tree_decoder`                    | `true`  | CUDA backend. `tree_decoder=false` gives upstream's CUDA graph loop.                                    |
+| `tree_precision`                  | `auto`  | `fp16` on RTX cards, `fp32` elsewhere. `tree_precision=fp32` is the exact mode and 2 to 3 times slower. |
+| `mlx_speculate`, `tree_speculate` | `true`  | Guess ahead. `false` decodes one token per step.                                                        |
 
 Requests that the new backends do not cover fall back to upstream's code on their own. The CUDA backend also falls back, with a message, if its kernels cannot be set up.
 
@@ -131,7 +132,7 @@ Requests that the new backends do not cover fall back to upstream's code on thei
 - Always provide a difficulty argument. If you leave it unknown, the model might generate with an inconsistent difficulty.
 - Increase the `cfg_scale` parameter to increase the effectiveness of the `mapper_id` and `descriptors` arguments.
 - You can use the `negative_descriptors` argument to guide the model away from certain styles. This only works when `cfg_scale > 1`. Make sure the number of negative descriptors is equal to the number of descriptors.
-- If your song style and desired beatmap style don't match well, the model might not follow your directions. For example, its hard to generate a high SR, high SV beatmap for a calm song. 
+- If your song style and desired beatmap style don't match well, the model might not follow your directions. For example, its hard to generate a high SR, high SV beatmap for a calm song.
 - If you already have timing done for a song, then you can give this to the model to greatly increase inference speed and accuracy: Use the `beatmap_path` and `in_context=[TIMING]` arguments.
 - To remap just a part of your beatmap, use the `beatmap_path`, `start_time`, `end_time`, and `add_to_beatmap=true` arguments.
 - To generate a guest difficulty for a beatmap, use the `beatmap_path` and `in_context=[GD,TIMING,KIAI]` arguments. Only for V31 model.
@@ -146,52 +147,52 @@ The benchmark is a song of exactly 60 seconds, the V32 model, default sampling s
 
 Generation time is measured with the models already loaded. It covers everything from the audio file to the finished `.osz`: audio decoding, both encoder passes, the timing pass, the map pass and post-processing. Each number is the mean over the same seeds for both sides.
 
-| | Upstream | Fork | Speedup |
-|---|---|---|---|
-| M3 Max, standard | 386 s | 7.0 s | 55x |
-| M3 Max, taiko | 189 s | 3.9 s | 49x |
-| RTX 2060 Super, standard | 49 s | 3.3 s | 15x |
-| RTX 2060 Super, taiko | 33 s | 1.3 s | 25x |
+|                          | Upstream | Fork  | Speedup |
+| ------------------------ | -------- | ----- | ------- |
+| M3 Max, standard         | 386 s    | 7.0 s | 55x     |
+| M3 Max, taiko            | 189 s    | 3.9 s | 49x     |
+| RTX 2060 Super, standard | 49 s     | 3.3 s | 15x     |
+| RTX 2060 Super, taiko    | 33 s     | 1.3 s | 25x     |
 
 On the Mac the upstream path is the stock PyTorch loop on MPS. Its time depends a lot on the seed: the two standard seeds took 227 s and 546 s for maps of almost the same size, which makes the speedup 34x for one and 74x for the other. On the PC the upstream path is its CUDA graph loop in fp32, because the 2060 Super has no native bf16.
 
-| RTX 2060 Super | PyTorch loop | Upstream default | Fork (fp32) | Fork (fp16) |
-|---|---|---|---|---|
-| Standard | 89 s (0.6x) | 49 s | 11.7 s (4.2x) | 3.3 s (15x) |
-| Taiko | 61 s (0.5x) | 33 s | 4.6 s (7.1x) | 1.3 s (25x) |
+| RTX 2060 Super | PyTorch loop | Upstream default | Fork (fp32)   | Fork (fp16) |
+| -------------- | ------------ | ---------------- | ------------- | ----------- |
+| Standard       | 89 s (0.6x)  | 49 s             | 11.7 s (4.2x) | 3.3 s (15x) |
+| Taiko          | 61 s (0.5x)  | 33 s             | 4.6 s (7.1x)  | 1.3 s (25x) |
 
 The sampled maps differ between the columns, because each path draws its random numbers differently. Averaged over the seeds the maps are of comparable size on both sides.
 
 Three more cards were tested on machines rented from vast.ai. Those machines have server CPUs from 2016, and on them the Python code that plans the guesses between decode steps took about as long as the GPU step itself. That is why the planner was rewritten in Rust. The numbers below are with the Rust planner.
 
-| | Upstream | Fork | Speedup |
-|---|---|---|---|
-| RTX 3060 (laptop chip), standard | 25.1 s | 3.8 s | 6.6x |
-| RTX 3060 (laptop chip), taiko | 15.0 s | 1.4 s | 11x |
-| RTX 3060 Ti, standard | 21.9 s | 2.7 s | 8.2x |
-| RTX 3060 Ti, taiko | 14.7 s | 1.1 s | 13x |
-| RTX 4080 Super, standard | 18.1 s | 1.8 s | 10x |
-| RTX 4080 Super, taiko | 12.0 s | 0.88 s | 14x |
+|                                  | Upstream | Fork   | Speedup |
+| -------------------------------- | -------- | ------ | ------- |
+| RTX 3060 (laptop chip), standard | 25.1 s   | 3.8 s  | 6.6x    |
+| RTX 3060 (laptop chip), taiko    | 15.0 s   | 1.4 s  | 11x     |
+| RTX 3060 Ti, standard            | 21.9 s   | 2.7 s  | 8.2x    |
+| RTX 3060 Ti, taiko               | 14.7 s   | 1.1 s  | 13x     |
+| RTX 4080 Super, standard         | 18.1 s   | 1.8 s  | 10x     |
+| RTX 4080 Super, taiko            | 12.0 s   | 0.88 s | 14x     |
 
 #### Loading
 
 Loading is a few seconds on either side and is paid once per process. The fork is a little quicker at it, since training-only imports are lazy and the PyTorch weights stay on the CPU.
 
-| Python imports and model loading | Upstream | Fork |
-|---|---|---|
-| M3 Max | 7.8 s | 3.0 s |
-| RTX 2060 Super | 6.6 s | 5.6 s |
+| Python imports and model loading | Upstream | Fork  |
+| -------------------------------- | -------- | ----- |
+| M3 Max                           | 7.8 s    | 3.0 s |
+| RTX 2060 Super                   | 6.6 s    | 5.6 s |
 
 The first map in a fresh process is also slower than the later ones, because the fork compiles its decode graphs when it first needs them. On the PC the first map takes about 2.5 s longer. On the Mac the first standard map took 16 s and the next two about 11 s each, before it settled at 7 s. Taiko on the Mac took 7 s for the first map and 4 s from the second.
 
 So a one-off `python inference.py` run, from starting Python to the finished map, looks like this:
 
-| One-off command | Upstream | Fork |
-|---|---|---|
-| M3 Max, standard | 549 s | 19 s |
-| M3 Max, taiko | 185 s | 11 s |
-| RTX 2060 Super, standard | 46 s | 11 s |
-| RTX 2060 Super, taiko | 41 s | 9 s |
+| One-off command          | Upstream | Fork |
+| ------------------------ | -------- | ---- |
+| M3 Max, standard         | 549 s    | 19 s |
+| M3 Max, taiko            | 185 s    | 11 s |
+| RTX 2060 Super, standard | 46 s     | 11 s |
+| RTX 2060 Super, taiko    | 41 s     | 9 s  |
 
 If you generate more than one map, use `quick.py`. It keeps the process alive, so every map after the first costs only the generation time from the first table. On the PC that is 1.3 to 3.3 s per map against 9 to 11 s for separate commands.
 
@@ -201,12 +202,12 @@ V32 is a 219M parameter encoder-decoder, a modified Whisper. A song is cut into 
 
 So the job is roughly 11,000 decoder steps at batch size 1. A single step of a model this small is far too little arithmetic to keep a GPU busy. This is what one map token cost before the fork:
 
-| | Time per map token |
-|---|---|
-| M3 Max, PyTorch on MPS | about 59 ms |
-| 2060 Super, plain `generate` loop | 18 ms |
-| 2060 Super, upstream's CUDA graph loop | 7.8 ms |
-| 2060 Super, reading every decoder weight once | roughly 1 ms |
+|                                               | Time per map token |
+| --------------------------------------------- | ------------------ |
+| M3 Max, PyTorch on MPS                        | about 59 ms        |
+| 2060 Super, plain `generate` loop             | 18 ms              |
+| 2060 Super, upstream's CUDA graph loop        | 7.8 ms             |
+| 2060 Super, reading every decoder weight once | roughly 1 ms       |
 
 The last row is an estimate of the floor: about 100M decoder weights in fp32, read at the 380 GB/s of memory bandwidth measured on that card. Everything above it is overhead. Python, framework dispatch for hundreds of tiny operations, and sampling on the CPU with a GPU sync for every token.
 
@@ -224,11 +225,11 @@ The output does not change. Every position has its own random number assigned in
 
 The guesser is simple on purpose. It is two count tables that fill up while the map is being generated. One predicts the kind of the next token from the last few kinds. The other predicts the value from the last few values of the same kind. Time tokens are stored as gaps, so the statistics carry over from one window to the next. Planning a 16 row tree takes about 45 µs of Python.
 
-| | Tokens per step |
-|---|---|
-| Taiko, tree of guesses | 5.5 |
-| Standard, tree of guesses | 2.7 |
-| Taiko, a single chain of guesses (the first version) | 2.2 |
+|                                                      | Tokens per step |
+| ---------------------------------------------------- | --------------- |
+| Taiko, tree of guesses                               | 5.5             |
+| Standard, tree of guesses                            | 2.7             |
+| Taiko, a single chain of guesses (the first version) | 2.2             |
 
 Standard gains less because the two position tokens of an object are close to unpredictable, so every object costs at least two steps.
 
@@ -266,11 +267,11 @@ Half precision is only used where it is harmless. Weights and the cached keys an
 
 The prompt pass of each window and the audio encoder were rebuilt the same way. The encoder takes about 11 ms per window on the 2060 Super. For a standard map of the 2 min 32 s song, with about 3,700 steps, the time splits like this:
 
-| Part | Time |
-|---|---|
-| Decode steps | 4.6 s |
-| Prompt passes | 1.8 s |
-| Audio encoder, two passes | 1.8 s |
+| Part                            | Time      |
+| ------------------------------- | --------- |
+| Decode steps                    | 4.6 s     |
+| Prompt passes                   | 1.8 s     |
+| Audio encoder, two passes       | 1.8 s     |
 | Guess planning and other Python | about 1 s |
 
 ### Start-up and the Python side
@@ -319,6 +320,7 @@ Speed is worth nothing if the model's output changes, so each stage of the work 
 - On a Mac, many generations back to back heat the machine up, and GPU throughput can drop to about a third until it cools down. A single run is not affected.
 
 ## See also
+
 - [Original README](README.upstream.md)
 - [Mapper Classifier](./classifier/README.md)
 - [RComplexion](./rcomplexion/README.md)
@@ -328,6 +330,7 @@ Speed is worth nothing if the model's output changes, so each stage of the work 
 Mapperatorinator is the work of [OliBomby](https://github.com/OliBomby). This fork only changes how inference is executed. Thanks for such an amazing project!
 
 Special thanks from the original project to:
+
 1. The authors of [osuT5](https://github.com/gyataro/osuT5) for their training code.
 2. Hugging Face team for their [tools](https://huggingface.co/docs/transformers/index).
 3. [Jason Won](https://github.com/jaswon) and [Richard Nagyfi](https://github.com/sedthh) for bouncing ideas.
