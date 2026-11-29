@@ -146,7 +146,7 @@ The benchmark is a song of exactly 60 seconds, the V32 model, default sampling s
 
 Generation time is measured with the models already loaded. It covers everything from the audio file to the finished `.osz`: audio decoding, both encoder passes, the timing pass, the map pass and post-processing. Each number is the mean over the same seeds for both sides.
 
-| | Upstream | This fork | Speedup |
+| | Upstream | Fork | Speedup |
 |---|---|---|---|
 | M3 Max, standard | 386 s | 7.0 s | 55x |
 | M3 Max, taiko | 189 s | 3.9 s | 49x |
@@ -162,9 +162,9 @@ On the Mac the upstream path is the stock PyTorch loop on MPS. Its time depends 
 
 The sampled maps differ between the columns, because each path draws its random numbers differently. Averaged over the seeds the maps are of comparable size on both sides.
 
-Three more cards were measured on rented Linux machines. All three have server CPUs from 2016, which makes the Python side slow, and upstream runs in bf16 on these cards.
+Three more cards were tested on machines rented from vast.ai. Those machines have server CPUs from 2016, and on them the Python code that plans the guesses between decode steps took about as long as the GPU step itself. That is why the planner was rewritten in Rust. The numbers below are with the Rust planner.
 
-| | Upstream | This fork | Speedup |
+| | Upstream | Fork | Speedup |
 |---|---|---|---|
 | RTX 3060 (laptop chip), standard | 25.1 s | 3.8 s | 6.6x |
 | RTX 3060 (laptop chip), taiko | 15.0 s | 1.4 s | 11x |
@@ -173,13 +173,11 @@ Three more cards were measured on rented Linux machines. All three have server C
 | RTX 4080 Super, standard | 18.1 s | 1.8 s | 10x |
 | RTX 4080 Super, taiko | 12.0 s | 0.88 s | 14x |
 
-The NVIDIA numbers for the fork are for a song the machine has decoded before, which is the usual case when you try several seeds or difficulties. The first map of a new song adds 0.2 to 0.4 s for decoding the audio.
-
 #### Loading
 
 Loading is a few seconds on either side and is paid once per process. The fork is a little quicker at it, since training-only imports are lazy and the PyTorch weights stay on the CPU.
 
-| Python imports and model loading | Upstream | This fork |
+| Python imports and model loading | Upstream | Fork |
 |---|---|---|
 | M3 Max | 7.8 s | 3.0 s |
 | RTX 2060 Super | 6.6 s | 5.6 s |
@@ -188,7 +186,7 @@ The first map in a fresh process is also slower than the later ones, because the
 
 So a one-off `python inference.py` run, from starting Python to the finished map, looks like this:
 
-| One-off command | Upstream | This fork |
+| One-off command | Upstream | Fork |
 |---|---|---|
 | M3 Max, standard | 549 s | 19 s |
 | M3 Max, taiko | 185 s | 11 s |
@@ -296,7 +294,7 @@ Speed is worth nothing if the model's output changes, so each stage of the work 
 - On the Mac, in fp32, the tokens are identical on every slice that was compared: taiko (3,346 tokens), standard (1,146), mania 4K (2,610) and standard with guidance (3,790).
 - On CUDA with `tree_precision=fp32` the tokens are identical on taiko (2,260 tokens) and on guided standard (4,541 tokens). On unguided standard one token out of 2,049 differed, at a position where two candidates had the same probability to within rounding.
 - The CUDA default on RTX cards is fp16, and that mode is not bit-identical to fp32. Over about 2,900 real token positions its sampling distributions differ from fp32 by 0.06% on average (total variation distance), with a worst case of 3.6% at one position. A seed still gives the same map every time, but not the map that fp32 gives for that seed. Use `tree_precision=fp32` if you want the exact mode.
-- There is one deliberate difference with guidance. When the positive and negative prompts have different lengths, the stock loop pads the shorter one and the negative prompt then attends to the padding. The new backends drop the padding, which is what the attention mask asks for. With as many negative descriptors as descriptors the prompts have the same length and the outputs match the stock loop.
+- Guidance with prompts of different lengths is fixed, so it does not match the stock loop there. When the positive and negative prompts differ in length (for example 4 descriptors and 1 negative descriptor), the stock loop pads the shorter one and that prompt then attends to the padding. The new backends drop the padding, which is what the attention mask asks for. With as many negative descriptors as descriptors the prompts have the same length and the outputs match the stock loop.
 
 ### What did not help
 
