@@ -738,7 +738,7 @@ class MLXDecoder(_Net):
         """The guess model of one generation pass; its statistics persist across windows."""
         g = self._guessers.get(context_type)
         if g is None:
-            g = self._guessers[context_type] = _Speculator(
+            g = self._guessers[context_type] = make_speculator(
                 _token_kinds(tokenizer), tokenizer.event_start[EventType.TIME_SHIFT],
                 tokenizer.event_end[EventType.TIME_SHIFT])
         return g
@@ -1180,6 +1180,18 @@ class _Speculator:
                     tie += 1
                     heapq.heappush(heap, (-p * nxt[0][1], tie, row, nxt, 0))
         return toks, parent, depth
+
+
+def make_speculator(kind_of, ts_lo, ts_hi, floor=None, branch=None, row_sizes=None):
+    """The guess planner: the native one (native_plan, same plans, several times faster) when its
+    library is there, else the Python one above."""
+    floor = _GUESS_FLOOR if floor is None else floor
+    branch = _MAX_BRANCH if branch is None else branch
+    row_sizes = _ROW_SIZES if row_sizes is None else row_sizes
+    from . import native_plan
+    if native_plan.library() is not None:
+        return native_plan.NativeSpeculator(kind_of, ts_lo, ts_hi, floor, branch, row_sizes)
+    return _Speculator(kind_of, ts_lo, ts_hi, floor=floor, branch=branch, row_sizes=row_sizes)
 
 
 def _top(d, k):

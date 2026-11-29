@@ -468,6 +468,91 @@ def should_load_separate_timing_model(args: InferenceConfig, output_type: list[C
 _audio_preloads: dict = {}
 
 
+_config_bases: dict = {}
+_CONFIG_GROUPS = ("train", "diffusion", "inference")
+
+
+def compose_config(config_name: str, overrides):
+    """The config of one request: what hydra.compose(config_name, overrides) returns.
+
+    Composing reads and merges the config files again every time, which takes 0.1 to 0.3 s. A
+    process that serves many requests composes each config once without overrides and applies
+    plain `key=value` overrides to a copy of it. Anything else (config groups, `+key`, `~key`)
+    goes through hydra as before."""
+    import copy
+    from hydra import compose, initialize_config_dir
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+
+    config_dir = str(Path(__file__).resolve().parent / "configs" / "inference")
+
+    def slow(ov):
+        with initialize_config_dir(config_dir=config_dir, version_base="1.1"):
+            return compose(config_name=config_name, overrides=ov)
+
+    overrides = list(overrides)
+    try:
+        parsed = OverridesParser.create().parse_overrides(overrides)
+        plain = all(not (o.is_delete() or o.is_add() or o.is_force_add() or o.is_sweep_override())
+                    and o.package is None and "/" not in o.key_or_group and "@" not in o.key_or_group
+                    and o.key_or_group not in _CONFIG_GROUPS for o in parsed)
+    except Exception:
+        plain = False
+    if not plain:
+        return slow(overrides)
+    base = _config_bases.get(config_name)
+    if base is None:
+        base = _config_bases[config_name] = slow([])
+    cfg = copy.deepcopy(base)
+    try:
+        for o in parsed:
+            OmegaConf.update(cfg, o.key_or_group, o.value(), merge=True)
+    except Exception:          # let hydra report what is wrong with the override
+        return slow(overrides)
+    return cfg
+
+
+_AUDIO_CACHE_FILES = 16
+
+
+def load_audio_cached(path: str, sample_rate: int, normalize: bool = True):
+    """load_audio_file with the decoded samples kept on disk.
+
+    Decoding a song takes 0.2 to 0.4 s (two ffmpeg processes and a resample), every time a map
+    is generated for it. The samples that come out are stored in ~/.cache/mapperatorinator-audio
+    under a key made of the file's path, size and modification time, so another seed or
+    difficulty of the same song reads them back instead. The newest 16 songs are kept.
+    MAPPERATORINATOR_AUDIO_CACHE=0 switches this off."""
+    import hashlib
+    import time
+    import numpy as np
+    if os.environ.get("MAPPERATORINATOR_AUDIO_CACHE", "1") == "0":
+        return load_audio_file(path, sample_rate, normalize=normalize)
+    try:
+        st = os.stat(path)
+        key = hashlib.sha1(f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{sample_rate}|{int(normalize)}|1".encode()).hexdigest()
+        folder = Path(os.environ.get("MAPPERATORINATOR_AUDIO_CACHE_DIR") or Path.home() / ".cache" / "mapperatorinator-audio")
+        cached = folder / f"{key}.npy"
+        if cached.exists():
+            samples = np.load(cached)
+            os.utime(cached)
+            return samples
+    except Exception:
+        return load_audio_file(path, sample_rate, normalize=normalize)
+    samples = load_audio_file(path, sample_rate, normalize=normalize)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / f"{key}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            np.save(f, samples)
+        os.replace(tmp, cached)
+        files = sorted(folder.glob("*.npy"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in files[_AUDIO_CACHE_FILES:] + [p for p in folder.glob("*.tmp") if p.stat().st_mtime < time.time() - 600]:
+            old.unlink(missing_ok=True)
+    except Exception:      # a cache that cannot be written is not an error
+        pass
+    return samples
+
+
 def preload_audio(args: InferenceConfig):
     """Start decoding the input audio in the background. Decoding is mostly an ffmpeg
     subprocess, so it overlaps with model loading instead of following it."""
@@ -478,8 +563,8 @@ def preload_audio(args: InferenceConfig):
 
     def work():
         try:
-            box["audio"] = load_audio_file(path, args.train.data.sample_rate,
-                                           normalize=args.train.data.normalize_audio)
+            box["audio"] = load_audio_cached(path, args.train.data.sample_rate,
+                                             normalize=args.train.data.normalize_audio)
         except Exception:  # the foreground load will raise the real error
             pass
 

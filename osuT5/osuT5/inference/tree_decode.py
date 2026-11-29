@@ -39,7 +39,8 @@ import torch.nn.functional as F
 
 from .server import get_eos_token_id, _build_generation_stats, build_logits_processors, model_generate
 from ..event import ContextType
-from .mlx_decode import _Speculator, _token_kinds, _MonotonicState, sampler_spec, _left_pad, mlx_supported
+from .mlx_decode import _Speculator, _token_kinds, _MonotonicState, sampler_spec, _left_pad, mlx_supported, make_speculator
+from . import native_plan
 
 # Row counts a round is captured for, and how the guess tree is grown. A round costs a fixed
 # amount (reading the weights once) plus something per row. On the tensor-core rounds the rows up
@@ -50,7 +51,13 @@ _TREE_TC = (tuple(int(v) for v in _env("TREE_ROW_SIZES", "16").split(",")), int(
             float(_env("TREE_FLOOR", 0.03)), int(_env("TREE_BRANCH", 4)))
 _TREE_PLAIN = (tuple(int(v) for v in _env("TREE_ROW_SIZES", "1,4,8,12").split(",")), int(_env("TREE_MAX_ROWS", 12)),
                float(_env("TREE_FLOOR", 0.05)), int(_env("TREE_BRANCH", 3)))
-_MAX_ROWS = 16                 # buffers are sized for this many rows
+# TREE_WIDE=1 (unguided tensor-core rounds on Ampere and newer): a round takes 32 rows when the tree
+# has that many likely guesses and 16 otherwise. Taiko and mania confirm about a sixth more tokens
+# per round that way, but a 32-row round costs about a tenth more and the host step grows too:
+# measured on a 3060 Ti and a 4080 Super the net gain was about 2% for taiko and nothing for
+# standard, so it is off by default.
+_TREE_TC_WIDE = ((16, 32), 32, float(_env("TREE_FLOOR", 0.05)), int(_env("TREE_BRANCH", 4)))
+_MAX_ROWS = max(32, int(_env("TREE_MAX_ROWS", 16)))    # buffers are sized for this many rows
 # Longest chain of guesses a round may confirm (the known token included): the width
 # of the commit at the start of the next round.
 _MAX_CHAIN = 16
@@ -73,7 +80,7 @@ for _kv in filter(None, os.environ.get("TREE_TC_SHAPE", "").split(",")):
     _TC_SHAPE[_kv.split("=")[0]] = int(_kv.split("=")[1])
 
 stats = {"rounds": 0, "rows": 0, "tokens": 0, "redraws": 0, "captures": 0, "capture_s": 0.0, "prefill_s": 0.0,
-         "round_s": 0.0, "plan_s": 0.0}
+         "round_s": 0.0, "plan_s": 0.0, "native": 0}
 
 
 def tree_supported(model) -> str | None:
@@ -849,6 +856,8 @@ extern "C" __global__ void process_rows(const float* logits, float* scores, cons
 #     cached keys and values are fp16, as before.
 _TC_KERNELS = r'''
 #define MT ((NROWS + 15) / 16)          /* 16-row tiles of the round's rows */
+#define MR ((R + 15) / 16)              /* 16-row tiles of one stream's rows (self-attention) */
+#define QR (MR * 16)
 struct __align__(16) U4 { unsigned x, y, z, w; };
 
 __device__ __forceinline__ void mma8(float* c, unsigned a01, unsigned a23, unsigned b) {
@@ -995,7 +1004,7 @@ __device__ __forceinline__ void gemm_tc(const wt* __restrict__ A, const wt* __re
             float y0 = v0 * c0 + v1 * s0_;
             float y1 = v1 * c1 + v0 * s1_;
             if (part == 0) {
-                float* q = qb + ((size_t) (b * H + head) * 16 + rr) * D;
+                float* q = qb + ((size_t) (b * H + head) * QR + rr) * D;
                 q[j] = y0;
                 q[j + D / 2] = y1;
             } else {
@@ -1115,7 +1124,7 @@ extern "C" __global__ void embed_tc(const wt* emb, const i64* gi, float* x, wt* 
 template <bool SELF>
 __device__ __forceinline__ void attn_part(const float* __restrict__ q, const wt* __restrict__ Kg, const wt* __restrict__ Vg,
                                           const i64* __restrict__ gi, const float* __restrict__ pad, int len, int unit,
-                                          float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pO) {
+                                          int row0, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pO) {
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     int wi = blockIdx.y * ANW + warp;
     // Queries of rows g and g + 8, dimensions t*16 .. t*16+15, as hi + lo fp16 pairs; the k-th pair
@@ -1139,8 +1148,8 @@ __device__ __forceinline__ void attn_part(const float* __restrict__ q, const wt*
     i64 pos0 = 0, anc0 = 0, anc8 = 0;
     if (SELF) {
         pos0 = gi[0];
-        if (g < R) anc0 = gi[O_ANC + g];
-        if (g + 8 < R) anc8 = gi[O_ANC + g + 8];
+        if (row0 + g < R) anc0 = gi[O_ANC + row0 + g];
+        if (row0 + g + 8 < R) anc8 = gi[O_ANC + row0 + g + 8];
     }
     float m0 = -INF, m8 = -INF, l0 = 0.f, l8 = 0.f;
     float O[8][4];
@@ -1244,9 +1253,8 @@ __device__ __forceinline__ void attn_part(const float* __restrict__ q, const wt*
 }
 
 // One block of D threads per (unit, row): add up the NPW shares of that row.
-__device__ __forceinline__ void attn_sum(const float* __restrict__ pm, const float* __restrict__ pl,
-                                         const float* __restrict__ pO, wt* __restrict__ o, int unit, int r) {
-    int d = threadIdx.x;
+__device__ __forceinline__ void attn_sum_d(const float* __restrict__ pm, const float* __restrict__ pl,
+                                           const float* __restrict__ pO, wt* __restrict__ o, int unit, int r, int d) {
     size_t first = (size_t) unit * NPW;
     float ms[NPW];
     float M = -INF;
@@ -1261,30 +1269,34 @@ __device__ __forceinline__ void attn_sum(const float* __restrict__ pm, const flo
     }
     o[d] = ST(acc / L);
 }
+__device__ __forceinline__ void attn_sum(const float* __restrict__ pm, const float* __restrict__ pl,
+                                         const float* __restrict__ pO, wt* __restrict__ o, int unit, int r) {
+    attn_sum_d(pm, pl, pO, o, unit, r, threadIdx.x);
+}
 
 extern "C" __global__ void __launch_bounds__(ANW * 32)
 attn_self(const float* qb, const wt* Kc, const wt* Vc, const i64* gi, const float* pad, int layer,
           float* pm, float* pl, float* pO) {
-    int g = blockIdx.x, b = g / H, h = g % H;
+    int g = blockIdx.x / MR, mt = blockIdx.x % MR, b = g / H, h = g % H;
     size_t head = ((size_t) b * NL + layer) * H + h;
-    attn_part<true>(qb + (size_t) g * 16 * D, Kc + head * TC * D, Vc + head * TC * D, gi, pad + (size_t) b * TC,
-                    (int) (gi[0] + R), g, pm, pl, pO);
+    attn_part<true>(qb + ((size_t) g * QR + mt * 16) * D, Kc + head * TC * D, Vc + head * TC * D, gi, pad + (size_t) b * TC,
+                    (int) (gi[0] + R), blockIdx.x, mt * 16, pm, pl, pO);
 }
 extern "C" __global__ void attn_self_sum(const float* pm, const float* pl, const float* pO, wt* o) {
     int g = blockIdx.x, r = blockIdx.y, b = g / H, h = g % H;
-    attn_sum(pm, pl, pO, o + ((size_t) b * R + r) * HD + h * D, g, r);
+    attn_sum(pm, pl, pO, o + ((size_t) b * R + r) * HD + h * D, g * MR + r / 16, r % 16);
 }
 extern "C" __global__ void __launch_bounds__(ANW * 32)
 attn_cross(const float* q2, const wt* cK, const wt* cV, const i64* gi, int layer, float* pm, float* pl, float* pO) {
     int h = blockIdx.x % H, mt = blockIdx.x / H;
     size_t head = (size_t) layer * H + h;
     attn_part<false>(q2 + ((size_t) h * 32 + mt * 16) * D, cK + head * SE * D, cV + head * SE * D, gi, nullptr,
-                     SE, NB * H + blockIdx.x, pm, pl, pO);
+                     SE, NB * H * MR + blockIdx.x, 0, pm, pl, pO);
 }
 extern "C" __global__ void attn_cross_sum(const float* pm, const float* pl, const float* pO, wt* o) {
     int h = blockIdx.x % H, mt = blockIdx.x / H, r = blockIdx.y;
     if (mt * 16 + r >= NROWS) return;
-    attn_sum(pm, pl, pO, o + ((size_t) mt * 16 + r) * HD + h * D, NB * H + blockIdx.x, r);
+    attn_sum(pm, pl, pO, o + ((size_t) mt * 16 + r) * HD + h * D, NB * H * MR + blockIdx.x, r);
 }
 
 // ---- the prompt pass (fp16 storage): many rows, so the projections are cuBLAS calls; these
@@ -1657,14 +1669,17 @@ class TreeDecoder:
         if self.use_tc:
             self.xh = torch.zeros((B * R, w.d), dtype=w.dtype, device=dev)             # fp16 copy of the residual stream
             self.nacc = torch.zeros((2, 32), dtype=torch.int64, device=dev)            # its row sums of squares (fixed point)
-            self.qtc = torch.zeros((B * w.H, 16, w.D), dtype=torch.float32, device=dev)   # self-attention queries
+            self.qtc = torch.zeros((B * w.H, 32, w.D), dtype=torch.float32, device=dev)   # self-attention queries
             self.q2tc = torch.zeros((w.H, 32, w.D), dtype=torch.float32, device=dev)      # cross-attention queries
-            units = B * w.H + 2 * w.H            # self-attention groups, then cross-attention (head, row tile)
+            units = 2 * B * w.H + 2 * w.H        # self-attention (group, row tile), then cross-attention (head, row tile)
             npw = _TC_SHAPE["ASPLIT"] * _TC_SHAPE["ANW"]
             self.att_m = torch.zeros(units * npw * 16, dtype=torch.float32, device=dev)
             self.att_l = torch.zeros_like(self.att_m)
             self.att_o = torch.zeros(units * npw * 16 * w.D, dtype=torch.float32, device=dev)
         self.row_sizes, self.max_rows, self.floor, self.branch = _TREE_TC if self.use_tc else _TREE_PLAIN
+        if (self.use_tc and self.B == 1 and cap >= (8, 0) and _env("TREE_WIDE", "0") == "1"
+                and "TREE_ROW_SIZES" not in os.environ and "TREE_MAX_ROWS" not in os.environ):
+            self.row_sizes, self.max_rows, self.floor, self.branch = _TREE_TC_WIDE
         self._was_masked = False
         self._modules: dict = {}
         self._graphs: dict = {}
@@ -2141,7 +2156,7 @@ class TreeDecoder:
         for i, L in enumerate(w.layers):
             k("gemm_qkv")((3 * HD // (8 * sh["OB_QKV"]),), (32 * sh["KS_QKV"],), xh, L.qkv_t, L.qkv_b, gi, self.cos32, self.sin32,
                           self.qtc, self.K, self.V, i, na, eps)
-            k("attn_self")((G, nsp), (32 * anw,), self.qtc, self.K, self.V, gi, self.pad_mask, i, *att)
+            k("attn_self")((G * ceil(R, 16), nsp), (32 * anw,), self.qtc, self.K, self.V, gi, self.pad_mask, i, *att)
             k("attn_self_sum")((G, R), (D,), *att, o)
             k("gemm_out")((out_blocks,), (32 * sh["KS_OUT"],), o, L.sa_o_t, L.sa_o_b, x, xh, nb, na)
 
@@ -2231,7 +2246,7 @@ class TreeDecoder:
         g = self._guessers.get(context_type)
         if g is None:
             from ..event import EventType
-            g = self._guessers[context_type] = _Speculator(
+            g = self._guessers[context_type] = make_speculator(
                 _token_kinds(tokenizer), tokenizer.event_start[EventType.TIME_SHIFT],
                 tokenizer.event_end[EventType.TIME_SHIFT], floor=self.floor, branch=self.branch,
                 row_sizes=self.row_sizes)
@@ -2453,6 +2468,55 @@ def model_generate_tree(model, tokenizer, model_kwargs, generate_kwargs):
         return _stock_generate(model, tokenizer, model_kwargs, generate_kwargs)
 
 
+def _native_rounds(req, guesser, rand, first):
+    """The round loop of _generate_tree with everything between two replays done in native code
+    (native_plan.Session): same rounds, same tokens."""
+    dec, spec = req.dec, req.spec
+    max_rows = dec.max_rows if req.speculate else 1
+    ses = native_plan.Session(guesser, dec, req.mono, rand, req.hard_cap - req.prompt_len, req.eos_ids,
+                              req.pad_token_id, max_rows, _MAX_CHAIN)
+    after, info = ses.after_round, ses.info
+    perf = time.perf_counter
+    t0 = perf()
+    R = ses.begin(first)
+    t_plan, t_round, rounds, rows = perf() - t0, 0.0, 0, 0
+    use_kernels, cap, sync = dec.use_kernels, dec.cap, dec.stream_sync
+    key, replay = None, None
+    while R > 0:
+        t0 = perf()
+        pos0 = dec.pos
+        T = next((b for b in _SLOT_BUCKETS if pos0 + R <= b <= cap), cap)
+        if (R, T) != key:
+            key, replay = (R, T), dec.round_graph(spec, R, T).replay
+        if use_kernels:                    # the graph reads hi/hf and writes hout itself
+            replay()
+            sync()
+        else:
+            dec.gi.copy_(dec.hi, non_blocking=True)
+            dec.gf.copy_(dec.hf, non_blocking=True)
+            replay()
+            dec.hout.copy_(dec.out)
+        t1 = perf()
+        rounds += 1
+        rows += R
+        R = after()
+        while R < 0:                       # a row whose nucleus did not fit the fast sampler
+            node = int(info[0])
+            dec.hout_np[node] = dec.exact_draw(spec, dec.out_s[node], rand[int(info[1])])
+            stats["redraws"] += 1
+            R = after()
+        dec.pos = int(info[2])
+        t_round += t1 - t0
+        t_plan += perf() - t1
+    req.mono.last, req.mono.active = ses.mono_state()
+    stats["rounds"] += rounds
+    stats["rows"] += rows
+    stats["round_s"] += t_round
+    stats["plan_s"] += t_plan
+    stats["native"] += rounds
+    return ses.tokens()
+
+
 def _generate_tree(model, tokenizer, model_kwargs, generate_kwargs):
     req = _Request(model, tokenizer, model_kwargs, generate_kwargs)
     if req.reason is not None:
@@ -2469,6 +2533,15 @@ def _generate_tree(model, tokenizer, model_kwargs, generate_kwargs):
         stats["prefill_s"] += time.perf_counter() - start_time
         guesser = dec.guesser(req.context_type, tokenizer)
         guesser.start_window(req.prompt)
+        if isinstance(guesser, native_plan.NativeSpeculator) and _trace is None:
+            tokens = _native_rounds(req, guesser, rand, cur)
+            stats["tokens"] += len(tokens)
+            if dev.type == "cuda":
+                torch.cuda.synchronize()
+            elapsed = time.perf_counter() - start_time
+            result = torch.cat([req.decoder_input_ids, torch.tensor([tokens], dtype=torch.long)], dim=1)
+            gen_stats = _build_generation_stats(result, {"decoder_input_ids": req.decoder_input_ids}, req.pad_token_id, elapsed)
+            return result, gen_stats
         max_rows = dec.max_rows if req.speculate else 1
         done = False
         while not done:

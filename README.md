@@ -5,7 +5,7 @@ This is a fork of [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapper
 What is different here:
 
 - On Apple silicon the audio encoder and the decode loop run on a new [MLX](https://github.com/ml-explore/mlx) backend with custom Metal kernels. A map for a 60 s song generates in 4 to 7 s on an M3 Max, about 50 times faster than upstream.
-- On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60 s song generates in 2 to 4 s on an RTX 2060 Super, 12 to 17 times faster than upstream's own fast path.
+- On NVIDIA GPUs a new decoder made of LLM-generated CUDA kernels replaces the stock loop. A map for a 60 s song generates in 1.3 to 3.3 s on an RTX 2060 Super, 15 to 25 times faster than upstream's own fast path, and in 0.9 to 1.8 s on an RTX 4080 Super.
 - Both backends decode several tokens per step by guessing ahead and keeping only the guesses the model confirms. With the same random numbers they emit the same tokens as the stock PyTorch loop. The half precision default on RTX cards is the one exception, see [Correctness](#correctness).
 - Three small tools: `quick.py` keeps the models loaded between maps, `mapset.py` generates several difficulties in one run, `known.py` tells you if the model knows a mapper or a beatmap.
 
@@ -150,17 +150,30 @@ Generation time is measured with the models already loaded. It covers everything
 |---|---|---|---|
 | M3 Max, standard | 386 s | 7.0 s | 55x |
 | M3 Max, taiko | 189 s | 3.9 s | 49x |
-| RTX 2060 Super, standard | 49 s | 4.1 s | 12x |
-| RTX 2060 Super, taiko | 33 s | 1.9 s | 17x |
+| RTX 2060 Super, standard | 49 s | 3.3 s | 15x |
+| RTX 2060 Super, taiko | 33 s | 1.3 s | 25x |
 
 On the Mac the upstream path is the stock PyTorch loop on MPS. Its time depends a lot on the seed: the two standard seeds took 227 s and 546 s for maps of almost the same size, which makes the speedup 34x for one and 74x for the other. On the PC the upstream path is its CUDA graph loop in fp32, because the 2060 Super has no native bf16.
 
 | RTX 2060 Super | PyTorch loop | Upstream default | Fork (fp32) | Fork (fp16) |
 |---|---|---|---|---|
-| Standard | 89 s (0.6x) | 49 s | 11.7 s (4.2x) | 4.1 s (12x) |
-| Taiko | 61 s (0.5x) | 33 s | 4.6 s (7.1x) | 1.9 s (17x) |
+| Standard | 89 s (0.6x) | 49 s | 11.7 s (4.2x) | 3.3 s (15x) |
+| Taiko | 61 s (0.5x) | 33 s | 4.6 s (7.1x) | 1.3 s (25x) |
 
 The sampled maps differ between the columns, because each path draws its random numbers differently. Averaged over the seeds the maps are of comparable size on both sides.
+
+Three more cards were measured on rented Linux machines. All three have server CPUs from 2016, which makes the Python side slow, and upstream runs in bf16 on these cards.
+
+| | Upstream | This fork | Speedup |
+|---|---|---|---|
+| RTX 3060 (laptop chip), standard | 25.1 s | 3.8 s | 6.6x |
+| RTX 3060 (laptop chip), taiko | 15.0 s | 1.4 s | 11x |
+| RTX 3060 Ti, standard | 21.9 s | 2.7 s | 8.2x |
+| RTX 3060 Ti, taiko | 14.7 s | 1.1 s | 13x |
+| RTX 4080 Super, standard | 18.1 s | 1.8 s | 10x |
+| RTX 4080 Super, taiko | 12.0 s | 0.88 s | 14x |
+
+The NVIDIA numbers for the fork are for a song the machine has decoded before, which is the usual case when you try several seeds or difficulties. The first map of a new song adds 0.2 to 0.4 s for decoding the audio.
 
 #### Loading
 
@@ -179,10 +192,10 @@ So a one-off `python inference.py` run, from starting Python to the finished map
 |---|---|---|
 | M3 Max, standard | 549 s | 19 s |
 | M3 Max, taiko | 185 s | 11 s |
-| RTX 2060 Super, standard | 46 s | 12 s |
-| RTX 2060 Super, taiko | 41 s | 10 s |
+| RTX 2060 Super, standard | 46 s | 11 s |
+| RTX 2060 Super, taiko | 41 s | 9 s |
 
-If you generate more than one map, use `quick.py`. It keeps the process alive, so every map after the first costs only the generation time from the first table. On the PC that is 2 to 4 s per map against 10 to 12 s for separate commands.
+If you generate more than one map, use `quick.py`. It keeps the process alive, so every map after the first costs only the generation time from the first table. On the PC that is 1.3 to 3.3 s per map against 9 to 11 s for separate commands.
 
 ### Where the time was going
 
@@ -270,6 +283,9 @@ Once decoding was fast, the fixed costs became visible.
 - Imports that only training needs are loaded lazily, and the audio file is decoded in a background thread while the models load. This saves about 2.5 s of start-up on the Mac.
 - Building the prompt tokens of a window was rewritten without per-element tensor writes. It is 22 times faster and produces the same tokens.
 - The guess planner caches its candidate lists and invalidates them exactly when the underlying counts change. A plan went from 108 µs to 45 µs and is identical to what the uncached planner produces.
+- The planner and the rest of the work between two GPU steps also exist in Rust (`osuT5/osuT5/inference/treeplan`). On a fast desktop CPU the Python version is cheap. On the old server CPUs of the rented machines it took 210 to 320 µs per step, a fifth to a third of the step itself. The Rust version needs about 45 µs there, including the call from Python. Its plans were compared with the Python planner's on 41,000 recorded positions and the generated maps are byte for byte the same with it on and off, in every mode. Prebuilt libraries for Windows, Linux and Apple silicon are in the repository, so nothing has to be installed. On the 2060 Super PC it brought the time between steps from about 180 µs to 35 µs. On other platforms it is built with `cargo` if Rust is installed, and without it the Python planner runs as before.
+- `quick.py` builds the config of a request from a cached copy. Composing it with Hydra took 0.12 s per map on the Mac, 0.22 s on the PC and 0.32 s on the rented machines. The cached path takes about 10 ms and gives the same config.
+- Decoded audio is kept on disk in `~/.cache/mapperatorinator-audio` for the 16 most recent songs. Decoding takes 0.2 to 0.4 s, and it used to be repeated for every seed and difficulty of a song. The cached samples are bit for bit what the decoder returned. Set `MAPPERATORINATOR_AUDIO_CACHE=0` to switch it off.
 - A one-off `inference.py` run still spends 3 to 6 s on Python imports and model loading, plus the warm-up of the first map. `quick.py` exists to pay that once.
 - `mapset.py` shares everything that does not depend on the difficulty. Two taiko difficulties of a 2 min 32 s song took 26.9 s on the Mac, against 58 s as two separate runs.
 
@@ -290,12 +306,16 @@ Speed is worth nothing if the model's output changes, so each stage of the work 
 - An fp16 convolution stem in the CUDA encoder. It doubled the encoder's error for a tiny gain.
 - Merging the final attention reduction into the attention kernel, larger blocks in the matrix kernels and finer prompt padding on CUDA. Slower or no change.
 - Loading the two models in parallel threads. `from_pretrained` in transformers is not thread safe.
+- Folding the attention sums into the attention kernels to save 24 kernel launches per step, tried on the 30 and 40 series. A launch costs about 1 µs there, but the fused version needs one block per head instead of four and came out between 0.5% faster and 13% slower.
+- Tuning the block shapes of the kernels per card. On a 3060, a 3060 Ti and a 4080 Super every shape that was tried landed within about 1% of the default.
 
 ### Limits
 
 - V32 is the only model that was tested. Models with another backbone, beam search, `parallel=true`, `use_server=true` and super timing run on upstream's code as before.
 - The web UI goes through upstream's inference server and was not tested with this fork. Expect upstream speed there.
-- All CUDA numbers come from one card on Windows. The code handles Linux but was never run there. There are no measurements on newer cards, where upstream's default path is faster than on the 2060 Super because it can use bf16. Mania and catch were not run on CUDA.
+- CUDA was measured on four cards: a 2060 Super on Windows, and a 3060, a 3060 Ti and a 4080 Super on Linux. Catch was not run on CUDA.
+- On the 30 and 40 series the decode step is bound by memory bandwidth, like on the 2060 Super. Sweeping the block shapes of the kernels changed the step time by about 1%, so there are no per-card kernel settings.
+- Rounds of 32 rows instead of 16 are supported on these cards (`TREE_WIDE=1`). Taiko and mania confirm about a sixth more tokens per step that way, but the step costs a tenth more, and the measured net gain was about 2% for taiko and nothing for standard. It is off by default.
 - The tensor core kernels need an RTX card (compute capability 7.5 or newer). Other NVIDIA cards use the fp32 kernels.
 - In the benchmark on the Mac, one standard seed gave a different map when it was repeated late in the same long-lived process. Fresh processes reproduced their maps exactly. This was not investigated yet.
 - On a Mac, many generations back to back heat the machine up, and GPU throughput can drop to about a third until it cools down. A single run is not affected.

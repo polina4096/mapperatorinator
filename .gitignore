@@ -11,3 +11,6 @@ test_inference_mai_mod.py
 *.lck
 .env
 .vscode
+# native planner build output
+osuT5/osuT5/inference/treeplan/target/
+osuT5/osuT5/inference/treeplan/Cargo.lock

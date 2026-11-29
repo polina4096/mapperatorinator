@@ -62,8 +62,7 @@ def serve(idle: float):
 
     def generate(overrides, config):
         t = time.perf_counter()
-        with initialize_config_dir(config_dir=str(REPO / "configs" / "inference"), version_base="1.1"):
-            cfg = compose(config_name=config, overrides=overrides)
+        cfg = inference.compose_config(config, overrides)
         args = OmegaConf.to_object(cfg)
         inference.compile_args(args, verbose=False)
         inference.setup_inference_environment(args.seed)
