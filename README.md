@@ -167,16 +167,16 @@ On the Mac the upstream path is the stock PyTorch loop on MPS. Its time depends 
 
 The sampled maps differ between the columns, because each path draws its random numbers differently. Averaged over the seeds the maps are of comparable size on both sides.
 
-Five more cards were tested on machines rented from vast.ai. The machines of the first three have server CPUs from 2016, and on them the Python code that plans the guesses between decode steps took about as long as the GPU step itself. That is why the planner was rewritten in Rust. The numbers below are with the Rust planner. The RTX 3060 and the RTX 4080 Super were measured before the planner started to use echoes (see [Several tokens per step](#several-tokens-per-step)) and would be somewhat faster now. The GTX 1660 Ti has no tensor cores and gets a mode of its own, described under [NVIDIA: the tree decoder](#nvidia-the-tree-decoder).
+Five more cards were tested on machines rented from vast.ai. The machines of the first three have server CPUs from 2016, and on them the Python code that plans the guesses between decode steps took about as long as the GPU step itself. That is why the planner was rewritten in Rust. The numbers below are with the Rust planner. The GTX 1660 Ti has no tensor cores and gets a mode of its own, described under [NVIDIA: the tree decoder](#nvidia-the-tree-decoder).
 
 |                                  | Upstream | Fork   | Speedup |
 | -------------------------------- | -------- | ------ | ------- |
-| RTX 3060 (laptop chip), standard | 25.1 s   | 3.8 s  | 6.6x    |
-| RTX 3060 (laptop chip), taiko    | 15.0 s   | 1.4 s  | 11x     |
+| RTX 3060 (laptop chip), standard | 25.1 s   | 2.9 s  | 8.7x    |
+| RTX 3060 (laptop chip), taiko    | 15.0 s   | 1.25 s | 12x     |
 | RTX 3060 Ti, standard            | 21.9 s   | 2.1 s  | 11x     |
 | RTX 3060 Ti, taiko               | 14.7 s   | 1.0 s  | 14x     |
-| RTX 4080 Super, standard         | 18.1 s   | 1.8 s  | 10x     |
-| RTX 4080 Super, taiko            | 12.0 s   | 0.88 s | 14x     |
+| RTX 4080 Super, standard         | 18.1 s   | 1.4 s  | 13x     |
+| RTX 4080 Super, taiko            | 12.0 s   | 0.80 s | 15x     |
 | RTX 5090, standard               | 15.3 s   | 0.79 s | 19x     |
 | RTX 5090, taiko                  | 8.1 s    | 0.35 s | 23x     |
 | GTX 1660 Ti, standard            | 51.5 s   | 6.2 s  | 8.3x    |
