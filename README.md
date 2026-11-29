@@ -23,7 +23,9 @@ You need:
 - Python 3.10
 - [Git](https://git-scm.com/downloads)
 - [ffmpeg](http://www.ffmpeg.org/) on your `PATH`
-- An NVIDIA GPU with a current driver, or an Apple silicon Mac. Other hardware is expected to behave like upstream and was not tested.
+- An NVIDIA GPU with a current driver, or an Apple silicon Mac.
+
+Other hardware is expected to behave like upstream and was not tested.
 
 ### 1. Clone the repository
 
